@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineE
 
 import config
 import pipeline
+from image_input import ImagePromptCombo
 from pipeline import PipelineContext
 from source.core import shopping_session as shopping
 from GetImage import image_search
@@ -130,7 +131,7 @@ class ShoppingPages:
         self.use_crawling_checkbox = QCheckBox('크롤링 사용')
         self.crawl_count_spin = QSpinBox(); self.crawl_count_spin.setRange(1, 100); self.crawl_count_spin.setValue(config.CRAWLER_COUNT_DEFAULT)
         self.crawl_count_spin.setEnabled(False); self.use_crawling_checkbox.toggled.connect(self.crawl_count_spin.setEnabled)
-        self.generate_images_checkbox = QCheckBox('AI 이미지 생성')
+        self.generate_images_checkbox = QCheckBox('본문 이미지 가공·생성')
         self.image_gen_count_spin = QSpinBox(); self.image_gen_count_spin.setRange(1, 10); self.image_gen_count_spin.setEnabled(False)
         self.search_images_checkbox = QCheckBox('이미지 검색')
         self.generate_images_checkbox.toggled.connect(lambda _: self.image_gen_count_spin.setEnabled(self.generate_images_checkbox.isChecked() or self.search_images_checkbox.isChecked()))
@@ -151,12 +152,14 @@ class ShoppingPages:
         self.model_combo = QComboBox()
         for label, value in config.AI_MODEL_CHOICES: self.model_combo.addItem(label, value)
         self.agents_combo = QComboBox(); populate_agents(self.agents_combo, None)
+        self.image_prompt_combo = ImagePromptCombo(self.model_combo, pipeline.load_input_defaults().image_prompt_name)
         self.review_checkbox = QCheckBox('발행 전 초안 검토'); self.review_checkbox.setChecked(True)
         self.submit_button = QPushButton(); self.review_checkbox.toggled.connect(self._update_submit_label)
         self._update_submit_label(); self.submit_button.clicked.connect(self.submit)
         form.addRow('제목', self.title_edit); form.addRow('글 유형', self.tone_combo)
         form.addRow(self.use_crawling_checkbox, self.crawl_count_spin)
         form.addRow(self.generate_images_checkbox, self.image_gen_count_spin)
+        form.addRow('이미지 프롬프트', self.image_prompt_combo)
         form.addRow(self.search_images_checkbox, self.search_download_checkbox)
         form.addRow('이미지 검색 시점', self.search_timing_combo)
         form.addRow(self.search_before_button); form.addRow(self.attach_button, self.clear_images_button); form.addRow(self.attachment_status)
@@ -254,8 +257,7 @@ class ShoppingPages:
             elif operation == 'travel_issue':
                 if not pipeline.is_connect_affiliate_url(result.url, 'travel'):
                     self.travel_status.setText('발급된 링크의 형식을 확인할 수 없습니다. 공식 사이트에서 확인하세요.'); return
-                if not self._append_link(result.url, 'travel'):
-                    self.travel_status.setText('이 링크는 이미 다른 유형으로 추가되어 있습니다. 유형을 바꾸려면 링크를 삭제한 뒤 다시 추가하세요.'); return
+                self._replace_product_link(result.url, 'travel')
                 self.travel_status.setText('기존 제휴 링크를 재사용했습니다.' if result.reused else '제휴 링크를 발급해 추가했습니다.')
             else:
                 self.travel_status.setText('공식 사이트의 여행 커넥트 → 상품 찾기 또는 발급 링크 관리에서 링크를 복사해 붙여넣으세요.')
@@ -322,6 +324,11 @@ class ShoppingPages:
         if not self._append_link(url, 'travel'):
             self.travel_status.setText('이 링크는 이미 다른 유형으로 추가되어 있습니다. 유형을 바꾸려면 링크를 삭제한 뒤 다시 추가하세요.'); return
         self.travel_status.setText('직접 발급한 여행 제휴 링크를 추가했습니다.')
+
+    def _replace_product_link(self, url, kind):
+        self._known_links = {url: kind}
+        self.links_edit.setPlainText(url)
+        self.memo_edit.clear()
 
     def _append_link(self, url, kind):
         text = self.links_edit.toPlainText()
@@ -579,8 +586,7 @@ class ShoppingPages:
     def _product_added(self, p):
         if not pipeline.is_connect_affiliate_url(p.affiliate_url, 'shopping'):
             self.result_status.setText('발급된 링크의 형식을 확인할 수 없습니다.'); return
-        if not self._append_link(p.affiliate_url, 'shopping'):
-            self.result_status.setText('이 링크는 이미 다른 유형으로 추가되어 있습니다. 유형을 바꾸려면 링크를 삭제한 뒤 다시 추가하세요.'); return
+        self._replace_product_link(p.affiliate_url, 'shopping')
         self.result_status.setText('제휴 링크를 확인하고 상품을 추가했습니다.')
 
     def submit(self):
@@ -602,6 +608,7 @@ class ShoppingPages:
                                   search_images=self.search_images_checkbox.isChecked(), search_images_download=self.search_download_checkbox.isChecked(),
                                   search_images_timing=self.search_timing_combo.currentData(),
                                   ai_model=self.model_combo.currentData(), account_id=self.account_combo.currentData(),
-                                  agents_md_path=self.agents_combo.currentData(), review_draft=self.review_checkbox.isChecked())
+                                  agents_md_path=self.agents_combo.currentData(), image_prompt_name=self.image_prompt_combo.currentData(),
+                                  review_draft=self.review_checkbox.isChecked())
         self.enqueue(context, title)
         self.result_status.setText('글쓰기 작업을 대기열에 추가했습니다.')

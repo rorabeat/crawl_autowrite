@@ -7,6 +7,7 @@ docs/PRD.md 6절, docs/ROADMAP.md Task 005에서 실제 로직을 구현했다. 
 
 import logging
 import os
+import platform
 import queue
 import shutil
 import subprocess
@@ -25,6 +26,21 @@ _SENTINEL = object()
 
 
 _spawn_lock = threading.Lock()
+
+
+def codex_cli_executable(command: str) -> str:
+    """Prefer the Windows npm package's native binary so cancellation stops Codex."""
+    resolved = shutil.which(command)
+    if os.name != "nt" or not resolved or Path(resolved).suffix.lower() != ".cmd":
+        return command
+    target = {"AMD64": ("x64", "x86_64"), "ARM64": ("arm64", "aarch64")}.get(platform.machine().upper())
+    if target is None:
+        return command
+    npm_arch, rust_arch = target
+    npm_codex = Path(resolved).parent / "node_modules" / "@openai" / "codex"
+    vendor = npm_codex / "node_modules" / "@openai" / f"codex-win32-{npm_arch}" / "vendor"
+    executable = vendor / f"{rust_arch}-pc-windows-msvc" / "bin" / "codex.exe"
+    return str(executable) if executable.is_file() else command
 
 
 def external_popen(*args, **kwargs):

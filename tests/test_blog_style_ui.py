@@ -1,0 +1,220 @@
+from threading import Event
+from unittest.mock import Mock
+
+import pytest
+
+from source.core import blog_style, shopping_session
+from source.ui import app
+from source.style_multitask import storage
+
+
+@pytest.fixture
+def window(qtbot, monkeypatch, tmp_path):
+    for name in (
+        "QUEUE_STATE_JSON_PATH",
+        "TASKS_JSON_PATH",
+        "INPUT_DEFAULTS_JSON_PATH",
+        "ACCOUNT_PROFILES_JSON_PATH",
+        "LAST_ACCOUNT_JSON_PATH",
+        "POST_RESULT_ROOT",
+        "AGENTS_DIR",
+    ):
+        monkeypatch.setattr(app.config, name, tmp_path / name)
+    app.config.AGENTS_DIR.mkdir()
+    agents_path = app.config.AGENTS_DIR / "AGENTS.md"
+    agents_path.write_text("# 기본 지침", encoding="utf-8")
+    monkeypatch.setattr(app.config, "AGENTS_MD_PATH", agents_path)
+    monkeypatch.setattr(storage, "STYLE_TASKS_PATH", tmp_path / "style_tasks.json")
+    monkeypatch.setattr(shopping_session, "load_settings", shopping_session.ShoppingSettings)
+    result = app.MainWindow()
+    qtbot.addWidget(result)
+    return result
+
+
+@pytest.mark.parametrize(
+    ("generation_first", "cancel_analysis"),
+    [(True, False), (False, False), (True, True)],
+)
+def test_blog_style_and_generation_coexist(window, qtbot, monkeypatch, generation_first, cancel_analysis):
+    old_agents = app.config.AGENTS_DIR / "AGENTS_기존.md"
+    old_agents.write_text("# 기존 지침", encoding="utf-8")
+    new_agents = app.config.AGENTS_DIR / "AGENTS_새블로그.md"
+    editor = window.agents_editor_tab
+    editor.refresh_agents_files()
+    window._refresh_writing_agents_choices()
+    choices = [window.input_tab.agents_md_combo, editor.agents_file_combo, window.shopping_pages.agents_combo]
+    for combo in choices:
+        combo.setCurrentIndex(combo.findData(str(old_agents)))
+    editor.text_edit.insertPlainText("저장하지 않은 편집")
+    dirty_text = editor.text_edit.toPlainText()
+    model = window.input_tab.ai_model_combo
+    model.setCurrentIndex(model.count() - 1)
+    selected_model = model.currentData()
+
+    generation_started = Event()
+    release_generation = Event()
+    analysis_started = Event()
+    release_analysis = Event()
+
+    def generate(context, *, on_step, cancel_event):
+        generation_started.set()
+        assert release_generation.wait(timeout=10)
+        return {"steps": {"generate": {"status": "success"}}}
+
+    def analyze(url, *, on_progress, cancel_event):
+        assert url == "https://blog.example/"
+        on_progress("공개 글을 읽는 중입니다.")
+        analysis_started.set()
+        assert release_analysis.wait(timeout=10)
+        if cancel_event.is_set():
+            raise blog_style.BlogStyleCancelled()
+        new_agents.write_text("# 새 작성 지침", encoding="utf-8")
+        return new_agents
+
+    monkeypatch.setattr(app.pipeline, "run_pipeline", generate)
+    monkeypatch.setattr(blog_style, "analyze_blog_style", analyze)
+    page = window.blog_style_page
+    item = window.navigation.findItems("블로그 스타일 분석", app.Qt.MatchFlag.MatchExactly)[0]
+    assert item.parent() is None
+    window.navigation.setCurrentItem(item)
+    assert window.pages.currentWidget() is page
+    page.url_edit.setText("  https://blog.example/  ")
+    queue = window.job_queue
+    context = app.PipelineContext(keyword="기존 글 생성", review_draft=False, ai_model=selected_model)
+
+    try:
+        if generation_first:
+            job = queue.enqueue(context, "기존 글 생성")
+            qtbot.waitUntil(generation_started.is_set)
+            page.start_button.click()
+        else:
+            page.start_button.click()
+            qtbot.waitUntil(analysis_started.is_set)
+            assert queue.current_job() is None
+            assert queue.pending_jobs() == []
+            assert not app.config.QUEUE_STATE_JSON_PATH.exists()
+            job = queue.enqueue(context, "기존 글 생성")
+        qtbot.waitUntil(generation_started.is_set)
+        qtbot.waitUntil(analysis_started.is_set)
+        qtbot.waitUntil(lambda: page.status_label.text() == "공개 글을 읽는 중입니다.")
+        assert "공개 글을 읽는 중입니다." in page.progress_log.toPlainText()
+        assert not page.start_button.isEnabled()
+        assert page.cancel_button.isEnabled()
+        assert len(queue.active_workers()) == 1
+        generation_worker = queue.active_workers()[0]
+        assert page.active_worker() is not generation_worker
+        queue_before = app.config.QUEUE_STATE_JSON_PATH.read_bytes()
+
+        if cancel_analysis:
+            page.cancel_button.click()
+        release_analysis.set()
+        qtbot.waitUntil(page.start_button.isEnabled)
+        assert not page.cancel_button.isEnabled()
+        assert queue.current_job() is job
+        assert queue.active_workers() == [generation_worker]
+        assert not generation_worker.cancel_event.is_set()
+        assert app.config.QUEUE_STATE_JSON_PATH.read_bytes() == queue_before
+        assert model.currentData() == generation_worker.context.ai_model == selected_model
+
+        for combo in choices:
+            assert combo.currentData() == str(old_agents)
+        assert editor.text_edit.toPlainText() == dirty_text
+        if cancel_analysis:
+            assert page.status_label.text() == "분석을 취소했습니다."
+            assert not page.result_label.text()
+            assert not new_agents.exists()
+        else:
+            assert page.result_label.text() == str(new_agents)
+            assert "샘플 리뷰를 반영한 작성 지침을 만들었습니다." in page.progress_log.toPlainText()
+            for combo in choices:
+                assert combo.findData(str(new_agents)) >= 0
+            for dialog in (app.TaskEditDialog(), app.BulkQueueEditDialog(context, count=2)):
+                qtbot.addWidget(dialog)
+                assert dialog.agents_md_combo.findData(str(new_agents)) >= 0
+    finally:
+        release_analysis.set()
+        release_generation.set()
+        qtbot.waitUntil(page.start_button.isEnabled)
+        qtbot.waitUntil(lambda: queue.current_job() is None)
+
+
+def test_failed_or_cancelled_analysis_can_be_retried(window, qtbot, monkeypatch):
+    started = Event()
+    page = window.blog_style_page
+    error = "공개 게시글을 읽을 수 없습니다."
+
+    def fail(url, *, on_progress, cancel_event):
+        raise ValueError(error)
+
+    def cancel(url, *, on_progress, cancel_event):
+        started.set()
+        assert cancel_event.wait(timeout=10)
+        raise blog_style.BlogStyleCancelled()
+
+    monkeypatch.setattr(blog_style, "analyze_blog_style", fail)
+    page.url_edit.setText("https://blog.example/")
+    page.url_edit.returnPressed.emit()
+    qtbot.waitUntil(page.start_button.isEnabled)
+    assert error in page.status_label.text()
+    assert not page.result_label.text()
+
+    monkeypatch.setattr(blog_style, "analyze_blog_style", cancel)
+    page.start_button.click()
+    try:
+        qtbot.waitUntil(started.is_set)
+        page.cancel_button.click()
+        qtbot.waitUntil(page.start_button.isEnabled)
+        assert page.status_label.text() == "분석을 취소했습니다."
+        assert not page.result_label.text()
+        assert list(app.config.AGENTS_DIR.iterdir()) == [app.config.AGENTS_MD_PATH]
+    finally:
+        page.cancel_analysis()
+        qtbot.waitUntil(page.start_button.isEnabled)
+
+
+def test_closing_during_analysis_cancels_without_persisting_queue(window, qtbot, monkeypatch):
+    started = Event()
+    cancelled = Event()
+    release = Event()
+    stopped = Event()
+    page = window.blog_style_page
+
+    def analyze(url, *, on_progress, cancel_event):
+        started.set()
+        assert cancel_event.wait(timeout=10)
+        cancelled.set()
+        assert release.wait(timeout=10)
+        stopped.set()
+        raise blog_style.BlogStyleCancelled()
+
+    question = Mock(side_effect=[app.QMessageBox.StandardButton.No, app.QMessageBox.StandardButton.Yes])
+    monkeypatch.setattr(app.QMessageBox, "question", question)
+    monkeypatch.setattr(blog_style, "analyze_blog_style", analyze)
+    window.show()
+    page.url_edit.setText("https://blog.example/")
+    page.start_button.click()
+    try:
+        qtbot.waitUntil(started.is_set)
+        assert not window.close()
+        assert page.active_worker().isRunning()
+        assert not window.close()
+        qtbot.waitUntil(cancelled.is_set)
+        timer_fired = Event()
+        app.QTimer.singleShot(0, timer_fired.set)
+        qtbot.waitUntil(timer_fired.is_set)
+        assert window.isVisible()
+        assert not stopped.is_set()
+        assert not window.close()
+        assert question.call_count == 2
+
+        release.set()
+        qtbot.waitUntil(lambda: not window.isVisible())
+        assert stopped.is_set()
+        assert page.active_worker() is None
+        assert "블로그 스타일 분석" in question.call_args.args[2]
+        assert "대기열" not in question.call_args.args[2]
+        assert not app.config.QUEUE_STATE_JSON_PATH.exists()
+    finally:
+        release.set()
+        page.cancel_analysis()
+        qtbot.waitUntil(page.start_button.isEnabled)

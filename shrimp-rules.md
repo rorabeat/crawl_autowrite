@@ -25,7 +25,7 @@
 
 - **크롤링** (`NaverBlogCrawlingByPlayWright/blogcontentsClawring.py`): `python blogcontentsClawring.py --keyword <키워드> --count <1~100> --mode http [--headless]`. `.env`는 `NAVER_CLIENT_ID`, `NAVER_CLIENT_SECRET`. 산출물은 스크립트 파일 위치 기준 `result/YYYYMMDD/{안전한제목}_{YYYYMMDD_HHMMSS}.txt`(실행 시 CWD 기준이 아님, `blogcontentsClawring.py`의 `get_base_dir()` 참조).
 - **AI 글 지침** (`PostResult/AGENTS.md`): 페르소나·문체·글 구조·HTML 출력 규격·폴더 규칙(`PostResult/<날짜_제목>/{images, blog, output}/`)을 정의한다. 오케스트레이터 코드는 이 파일을 조회/편집 UI에서만 열고, 프로그램이 이 파일의 내용(폴더 규칙, 문체 등)을 자동 생성·덮어쓰기·재구성하지 않는다.
-- **자동 발행** (`NaverAutoWrite/main.py`): `python main.py --md <md파일경로> [--blog-id <id>] [--headless] [--session-file <path>]`. `.env`는 `NAVER_ID`, `NAVER_PW`, `NAVER_BLOG_ID`, `NAVER_CATEGORY`(선택). md 규칙: 첫 번째 `# H1` = 제목, `![대체텍스트](경로)` = 이미지.
+- **자동 발행** (`NaverAutoWrite/main.py`): `python main.py --md <md파일경로> [--blog-id <id>] [--headless] [--session-file <path>]`. 계정 식별 설정은 `NAVER_ID`, `NAVER_BLOG_ID`, `NAVER_CATEGORY`(선택). 로그인은 직접 수행하며 계정별 영속 브라우저 프로필을 재사용한다. md 규칙: 첫 번째 `# H1` = 제목, `![대체텍스트](경로)` = 이미지.
 
 ## 5. 서브프로세스 연동 시 필수 처리 (`subprocess_runner.py`, `pipeline.py` 구현 시)
 

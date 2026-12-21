@@ -22,7 +22,7 @@ from typing import TypedDict
 #
 # PyInstaller --onefile로 묶으면 sys.frozen이 True가 되고 __file__은 실행할 때마다
 # 새로 풀리는 임시 압축 해제 폴더(sys._MEIPASS)를 가리키게 되어, 그 기준으로는
-# NaverBlogCrawlingByPlayWright/NaverAutoWrite/PostResult 같은 실제 exe 옆의 폴더를
+# NaverBlogCrawlingByPlayWright, source/NaverAutoWrite, PostResult 같은 실제 exe 옆의 폴더를
 # 찾지 못한다(README에 명시된 대로 두 서브 프로젝트는 exe에 번들되지 않고 exe 옆에
 # 그대로 있어야 한다). 이 경우 __file__ 대신 실행 파일 자신의 위치(sys.executable)를
 # 기준점으로 삼는다.
@@ -142,6 +142,8 @@ def build_claude_exec_args(model: str) -> list[str]:
 # InputDefaults/TaskItem/PipelineContext에 그대로 저장한다(값 하나로 백엔드+모델을 함께 관리).
 # ---------------------------------------------------------------------------
 AI_MODEL_CHOICES: list[tuple[str, str]] = [
+    ("Codex · GPT-6.2 Sol + imagegen (GPT Image 2.5 Flare 요청)", "codex:gpt-6.2-sol"),
+    ("Codex · GPT-6.2 Astra + imagegen (GPT Image 2.5 Flare 요청)", "codex:gpt-6.2-astra"),
     ("Codex · GPT-6.1 Sol + imagegen (GPT Image 2.5 Flare 요청)", "codex:gpt-6.1-sol"),
     ("Codex · GPT-6.1 Terra + imagegen (GPT Image 2.5 Flare 요청)", "codex:gpt-6.1-terra"),
     ("Codex · GPT-6 Astra + imagegen (GPT Image 2.5 Flare 요청)", "codex:gpt-6-astra"),
@@ -154,8 +156,9 @@ AI_MODEL_CHOICES: list[tuple[str, str]] = [
 # imagegen 내장 도구의 모델/품질은 CLI에서 고정할 수 없어 프롬프트 요청으로만 전달.
 IMAGE_GENERATION_MODEL = "gpt-image-2.5-flare"
 CODEX_LOW_QUALITY_IMAGE_MODELS = ("gpt-6-luna",)
+CODEX_REASONING_EFFORT = "low"
 AI_MODEL_HELP = (
-    "Codex: imagegen으로 AI 이미지 생성. GPT Image 2.5 Flare 및 Low는 프롬프트 요청이며 "
+    "Codex: 추론 강도 Low. imagegen의 GPT Image 2.5 Flare 및 Low는 프롬프트 요청이며 "
     "실제 모델·품질은 설치된 도구의 지원 범위에 따릅니다. "
     "Claude: sonnet/haiku 최신 별칭 사용(공식 현재 5.5, 로컬 설정에 따라 달라질 수 있음). "
     "이미지는 WebSearch/WebFetch로 검색·다운로드하며 AI 이미지 생성은 하지 않습니다."
@@ -220,7 +223,7 @@ def normalize_image_paths_in_md(md_path: Path, base_dir: Path) -> None:
     """md 내 로컬 이미지 참조 경로를 base_dir(work_dir) 기준 상대경로로 정규화한다.
 
     md 파일은 사람이 직접 열어볼 수 있어야 하므로 이미지 경로는 절대경로가 아니라
-    "images/파일명" 같은 짧은 상대경로로 남긴다(사용자 요청). NaverAutoWrite/main.py는
+    "images/파일명" 같은 짧은 상대경로로 남긴다(사용자 요청). source/NaverAutoWrite/main.py는
     md 파일 자신의 위치를 기준으로 상대경로를 해석하도록 되어 있으므로(editor.py
     input_body의 base_dir 인자), md와 images/ 폴더가 항상 같은 work_dir 밑에 있는 한
     이 상대경로로도 실제 파일을 정확히 찾는다. http(s) 원격 URL은 그대로 둔다.
@@ -276,6 +279,7 @@ def build_codex_exec_args(
         args += ["--image", image_path]
     args += ["--cd", str(work_dir)]
     args += ["--sandbox", sandbox]
+    args += ["-c", f'model_reasoning_effort="{CODEX_REASONING_EFFORT}"']
     if model:
         args += ["--model", model]
     args += ["--output-last-message", str(output_last_message_path)]
@@ -283,10 +287,10 @@ def build_codex_exec_args(
 
 
 # ---------------------------------------------------------------------------
-# C. 자동 발행 — NaverAutoWrite/main.py
+# C. 자동 발행 — source/NaverAutoWrite/main.py
 # 계약 원문: python main.py --md <md파일경로> [--blog-id <id>] [--headless] [--session-file <path>]
 # ---------------------------------------------------------------------------
-PUBLISHER_DIR = _WORK_ROOT / "NaverAutoWrite"
+PUBLISHER_DIR = _WORK_ROOT / "source" / "NaverAutoWrite"
 PUBLISH_LOG_DIR = _WORK_ROOT / "log"
 PUBLISHER_SCRIPT = "main.py"
 PUBLISHER_ENV_VARS = ("NAVER_ID", "NAVER_BLOG_ID", "NAVER_CATEGORY")
@@ -384,7 +388,7 @@ PRELOGIN_SCRIPT = "prelogin.py"
 
 def publish_profile() -> Path:
     """Single installed-Chrome profile; never migrate account profiles implicitly."""
-    return (PUBLISHER_DIR.parent / "data" / "chrome-publish-profile").resolve()
+    return (_WORK_ROOT / "data" / "chrome-publish-profile").resolve()
 
 
 def publish_session_env() -> dict[str, str]:
@@ -448,13 +452,46 @@ POST_RESULT_ROOT = _WORK_ROOT / "PostResult"
 AGENTS_DIR = _WORK_ROOT / "agents"
 
 AGENTS_MD_PATH = AGENTS_DIR / "AGENTS.md"
+COMMON_AGENTS_RELATIVE_PATH = Path("common") / "common_agents.md"
 
 
 def list_agents_md_files() -> list[Path]:
     """agents/ 폴더에 모아둔 AGENTS.md 템플릿 파일 목록을 이름순으로 반환한다."""
     if not AGENTS_DIR.exists():
         return []
-    return sorted(AGENTS_DIR.glob("*.md"), key=lambda p: p.name)
+    return sorted(AGENTS_DIR.glob("*.md"), key=lambda path: path.name)
+
+
+IMAGE_PROMPTS_DIR = AGENTS_DIR / "image_prompts"
+IMAGE_PROMPT_DEFAULT_NAME = "image_agents_default.md"
+IMAGE_PROMPT_REAL_NAME = "image_agent_real.md"
+IMAGE_PROMPT_TASK_MARKER = "{작업_지시}"
+
+
+def image_prompt_default_path() -> Path:
+    """Seed the editable default from the frozen bundle on first use."""
+    path = IMAGE_PROMPTS_DIR / IMAGE_PROMPT_DEFAULT_NAME
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if path.is_file() or bundle_root is None:
+        return path
+
+    bundled = Path(bundle_root) / "agents" / "image_prompts" / IMAGE_PROMPT_DEFAULT_NAME
+    try:
+        content = bundled.read_bytes()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content)
+    except FileExistsError:
+        return path
+    except OSError:
+        return bundled
+    return path
+
+
+def list_image_prompt_files() -> list[Path]:
+    """Return the image prompt presets without including writing instructions."""
+    return sorted((path for path in IMAGE_PROMPTS_DIR.glob("*.md") if path.is_file()), key=lambda path: path.name)
+
 
 # 저장된 태스크(대기열에 넣기 전 미리 만들어 둔 작업 정의) 영속화 경로. _WORK_ROOT 기준이라
 # exe로 빌드해도 exe 옆에 생긴다(사용자별 로컬 데이터라 저장소에 커밋하지 않음).

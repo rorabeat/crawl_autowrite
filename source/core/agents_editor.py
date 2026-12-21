@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 AGENTS_MD_PATH = config.AGENTS_MD_PATH
 
 
-def create_agents_md(name: str) -> Path:
-    """agents/ 안에 빈 템플릿을 생성한다. 기존 파일은 덮어쓰지 않는다."""
+def create_agents_md(name: str, *, directory: Path | None = None) -> Path:
+    """지정한 폴더에 빈 템플릿을 생성한다. 기존 파일은 덮어쓰지 않는다."""
     name = name.strip()
     if name.lower().endswith(".md"):
         name = name[:-3]
@@ -33,8 +33,9 @@ def create_agents_md(name: str) -> Path:
         or re.fullmatch(r"(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", name.split(".")[0])
     ):
         raise ValueError("폴더 경로나 특수문자 없이 올바른 파일 이름을 입력해 주세요.")
-    config.AGENTS_DIR.mkdir(parents=True, exist_ok=True)
-    path = config.AGENTS_DIR / f"{name}.md"
+    directory = config.AGENTS_DIR if directory is None else directory
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.md"
     with path.open("x", encoding="utf-8"):
         pass
     return path

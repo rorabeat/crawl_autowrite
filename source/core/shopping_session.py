@@ -22,7 +22,7 @@ class ShoppingService:
     def _session(self):
         import config
         from playwright.sync_api import sync_playwright
-        from NaverAutoWrite.login_session.session import chrome_session, chrome_endpoint, SessionVerificationError
+        from source.NaverAutoWrite.login_session.session import chrome_session, chrome_endpoint, SessionVerificationError
         try:
             with sync_playwright() as pw:
                 profile = config.publish_profile()

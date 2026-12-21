@@ -4,28 +4,59 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.coverage
+htmlcov/
 
 # 가상환경
 .venv/
+venv/
+
+# 로컬 환경 변수와 인증 정보. 공유용 예제는 추적할 수 있다.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# PC별 절대 경로가 들어 있는 MCP 설정과 개인 편집기 설정
+/.mcp.json
+/source/NaverAutoWrite/.mcp.json
+/.vscode/settings.json
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+
+# 개발 세션의 로컬 인계 기록
+/handoff/
 
 # PyInstaller 빌드 산출물
 build/
+/Release/
+/.local-release-backup/
+/runtime/ms-playwright/
 dist/
 *.spec
-# exe 자신은 NaverBlogCrawlingByPlayWright/NaverAutoWrite/PostResult와 같은 레벨(루트)에
+# exe 자신은 NaverBlogCrawlingByPlayWright, source/NaverAutoWrite, PostResult와 같은 레벨(루트)에
 # 둬야 config.py의 _WORK_ROOT가 올바르게 잡힌다(dist/ 안에 두면 한 단계 어긋남) — 그래서
 # 빌드 산출물 exe도 루트에 생기며, 컴파일된 바이너리라 커밋 대상이 아니다.
 *.exe
 
-# 작업 산출물(크롤링 결과/생성 이미지) — 개인 데이터+대용량이라 저장소에 포함하지 않음.
-# PostResult/AGENTS.md(스타일 지침 파일)는 파일이라 이 규칙에 걸리지 않고 그대로 추적됨.
-PostResult/*/
-style_multitask/runs/
-style_multitask/style_tasks.json
-style_multitask/style_tasks.json.tmp
+# 크롤링·글쓰기·발행 산출물. PostResult의 공유 지침 파일은 제외 규칙의 예외다.
+/PostResult/*
+!/PostResult/AGENTS.md
+/NaverBlogCrawlingByPlayWright/result/
+/source/style_multitask/runs/
+/source/NaverAutoWrite/post/
 
-# NaverAutoWrite/post/도 같은 성격의 작업 산출물(테스트로 생성된 md·이미지)이라 제외.
-NaverAutoWrite/post/
+# 실행 로그와 이미지 다운로드 캐시
+/log/
+*.log
+/GetImage/_cache/
+
+# 로그인 세션, 브라우저 프로필, 계정 연결 상태와 프로필 잠금 파일
+/data/
+.naver_session/
+/.shopping_connect/
+.profile-lock-*
 
 # shrimp-task-manager MCP 로컬 데이터
 shrimp_data/
@@ -40,25 +71,20 @@ input_defaults.json.tmp
 
 # 대기열 상태(사용자별 로컬 실행 상태)
 queue_state.json
+queue_state.json.tmp
+/source/style_multitask/style_tasks.json
+/source/style_multitask/style_tasks.json.tmp
+last_account.json
+last_account.json.tmp
+/NaverBlogCrawlingByPlayWright/api_usage_stats.json
+/NaverBlogCrawlingByPlayWright/gui_preferences.json
 
-# 다중 네이버 계정 자격증명(평문 아이디/비밀번호 포함, config.ACCOUNTS_JSON_PATH)
+# 이전 계정 파일이 실수로 추가되지 않게 방지한다.
 accounts.json
 accounts.json.tmp
-
-# 계정별 네이버 로그인 세션(크롬 프로필 디렉터리)
-.naver_session/
-
-# GetImage(이미지 검색) 서브 프로젝트의 API 키(시크릿) 및 다운로드 캐시
-GetImage/.env
-GetImage/_cache/
+# 계정 식별 정보는 개인별 로컬 데이터다.
+account_profiles.json
+account_profiles.json.tmp
 
 # PowerPoint 임시 잠금 파일
 ~$*.pptx
-
-# Claude Code 로컬 전용 설정/락 파일(팀 공유용 settings.json은 추적)
-.claude/settings.local.json
-.claude/scheduled_tasks.lock
-last_account.json
-
-# 서브 프로젝트(NaverBlogCrawlingByPlayWright/, NaverAutoWrite/)는 각자 자체 .gitignore로
-# .env·가상환경·크롬 세션 프로필을 이미 제외한다.

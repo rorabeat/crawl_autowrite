@@ -2761,7 +2761,7 @@ Playwright의 `connect_over_cdp`는 `Target.setAutoAttach` 뒤 **기존 모든 �
 c:\gitRepo\crawl_autowrite\accounts.json 이 파일 아니야
 
 
-**AI 처리 요약:** 네, 맞습니다. `C:\gitRepo\crawl_autowrite\accounts.json`에 여러 네이버 계정의 로그인 정보(`naver_id`, `naver_pw`)가 평문으로 저장되어 있습니다. 총 3개 계정(`d2njjang`, `earlybirdyes`, `picknoteplus`)이 등록되어 있네요.  이 파일이 git에 추적되고 
+**AI 처리 요약:** 네, 맞습니다. `C:\gitRepo\crawl_autowrite\accounts.json`에 여러 네이버 계정의 로그인 정보(`naver_id`, `naver_pw`)가 평문으로 저장되어 있습니다. 총 3개 계정이 등록되어 있네요.  이 파일이 git에 추적되고
 
 ## 2026-09-09 21:35:54 - 사용자 프롬프트
 
@@ -2770,7 +2770,7 @@ c:\gitRepo\crawl_autowrite\accounts.json 이 파일 아니야
 - NaverAutoWrite/config.py에서 이 .env를 로드해서 사용합니다. === 그럼 이건 뭐야
 
 
-**AI 처리 요약:** 네, 그것도 맞습니다. 정리하면 이 저장소에는 네이버 로그인 비밀번호가 **두 곳**에 저장되어 있습니다.  1. `C:\gitRepo\crawl_autowrite\NaverAutoWrite\.env`    - 단일 계정용 (`NAVER_ID=earlybirdyes`, `NAVER_PW=tpxkrrl01!@#`)    - `NaverAutoWrite/config.py
+**AI 처리 요약:** 네, 그것도 맞습니다. 정리하면 이 저장소에는 네이버 로그인 비밀번호가 **두 곳**에 저장되어 있습니다.  1. `C:\gitRepo\crawl_autowrite\NaverAutoWrite\.env`    - 단일 계정용 (`NAVER_ID=YOUR_NAVER_ID`, `NAVER_PW=YOUR_NAVER_PASSWORD`)    - `NaverAutoWrite/config.py
 
 ## 2026-09-09 21:36:16 - 사용자 프롬프트
 

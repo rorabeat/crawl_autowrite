@@ -20,7 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, Qt, QObject, QPointF, QRectF, QThread, QTimer, QUrl, Signal, SignalInstance
+from PySide6.QtCore import QBuffer, QIODevice, Qt, QObject, QPointF, QRectF, QSignalBlocker, QThread, QTimer, QUrl, Signal, SignalInstance
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -35,6 +35,12 @@ from PySide6.QtGui import (
     QPixmap,
     QPolygonF,
     QRadialGradient,
+    QTextBlockFormat,
+    QTextCursor,
+    QTextFormat,
+    QTextFrameFormat,
+    QTextLength,
+    QTextOption,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -73,8 +79,9 @@ import config
 import pipeline
 import shopping_ui
 from GetImage import image_search
-from image_input import ImageDropList
+from image_input import ImageDropList, ImagePromptCombo, populate_image_prompt_combo
 from pipeline import PipelineContext, TaskItem
+from source.ui.blog_style_ui import BlogStylePage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname).1s %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -84,7 +91,7 @@ logger = logging.getLogger(__name__)
 # 잘라서 보여준다(전체 내용은 output/, blog/ 폴더의 실제 파일에서 확인).
 LOG_LINE_MAX_CHARS = 300
 
-TAB_TITLES = ["입력", "AGENTS.md 편집", "실행·로그", "결과", "스타일 분석 멀티작업", "초안 검토"]
+TAB_TITLES = ["입력", "AGENTS.md 편집", "이미지 프롬프트 편집", "실행·로그", "결과", "스타일 분석 멀티작업", "초안 검토"]
 
 
 def build_app_icon(size: int = 256) -> QIcon:
@@ -412,6 +419,9 @@ class LogPanel(QWidget):
         state = "취소됨" if "canceled" in statuses else ("실패" if "failed" in statuses or result.get("error") else "완료")
         if state == "완료":
             self.progress_bar.setValue(100)
+            warning = result.get("steps", {}).get("publish", {}).get("warning")
+            if warning:
+                state = f"완료 · {warning}"
         self.summary_label.setText(f"{self._progress_title} · {state}")
         self.summary_log.append(f"{time.strftime('%H:%M:%S')} {state}")
 
@@ -445,7 +455,8 @@ def _populate_agents_md_combo(combo: QComboBox, current_path: str | None) -> Non
         if md_file.resolve() == default_resolved:
             continue
         combo.addItem(md_file.stem, str(md_file))
-    if current_path:
+    common_path = config.AGENTS_DIR / config.COMMON_AGENTS_RELATIVE_PATH
+    if current_path and Path(current_path).resolve() != common_path.resolve():
         idx = combo.findData(current_path)
         if idx == -1:
             combo.addItem(f"{Path(current_path).name} (agents 폴더 밖)", current_path)
@@ -679,7 +690,7 @@ class InputTab(QWidget):
         self.logout_button.clicked.connect(self._on_logout_clicked)
         self._prelogin_worker: PreloginWorker | None = None
 
-        self.generate_images_checkbox = QCheckBox("AI 실사 이미지 생성(블로그 글 작성 후 위임)")
+        self.generate_images_checkbox = QCheckBox("본문 이미지 가공·생성")
         self.generate_images_checkbox.setChecked(input_defaults.generate_images)
         self.generate_images_checkbox.toggled.connect(self._save_input_defaults)
 
@@ -731,6 +742,10 @@ class InputTab(QWidget):
         self.agents_md_combo = QComboBox()
         _populate_agents_md_combo(self.agents_md_combo, self.agents_md_path)
         self.agents_md_combo.currentIndexChanged.connect(self._on_agents_md_selected)
+        self.image_prompt_combo = ImagePromptCombo(self.ai_model_combo, input_defaults.image_prompt_name)
+        self.image_prompt_combo.currentIndexChanged.connect(
+            lambda: self._save_input_defaults(save_image_prompt=True)
+        )
 
         self.comment_edit = QTextEdit()
         self.comment_edit.setPlaceholderText("comment(선택)")
@@ -787,7 +802,8 @@ class InputTab(QWidget):
         generate_images_row = QHBoxLayout()
         generate_images_row.addWidget(self.generate_images_checkbox)
         generate_images_row.addWidget(self.image_gen_count_spin)
-        generate_images_row.addStretch()
+        generate_images_row.addWidget(QLabel("프롬프트"))
+        generate_images_row.addWidget(self.image_prompt_combo, 1)
 
         search_images_row = QHBoxLayout()
         search_images_row.addWidget(self.search_images_checkbox)
@@ -850,7 +866,7 @@ class InputTab(QWidget):
 
     def _on_agents_md_selected(self, _index: int) -> None:
         self.agents_md_path = self.agents_md_combo.currentData()
-        self._save_input_defaults()
+        self._save_input_defaults(save_agents_md=True)
 
     def _on_generate_images_toggled(self, checked: bool) -> None:
         """"AI 실사 이미지 생성"과 "이미지 검색"은 배타적으로 켠다(사용자 요청)."""
@@ -967,9 +983,10 @@ class InputTab(QWidget):
         else:
             self.login_status_label.setText("로그인 확인 실패: " + self.login_status_label.text())
 
-    def _save_input_defaults(self) -> None:
+    def _save_input_defaults(self, *, save_agents_md: bool = False, save_image_prompt: bool = False) -> None:
         """AI 이미지 생성/이미지 검색 사용 여부·개수, 커스텀 AGENTS.md 경로를 바꿀 때마다
         즉시 input_defaults.json에 저장해 다음 앱 실행에도 같은 값으로 시작하게 한다."""
+        defaults = pipeline.load_input_defaults()
         pipeline.save_input_defaults(
             pipeline.InputDefaults(
                 review_draft=self.review_draft_checkbox.isChecked(),
@@ -979,7 +996,8 @@ class InputTab(QWidget):
                 search_images_download=self.search_download_checkbox.isChecked(),
                 search_images_timing="after" if self.search_timing_after_radio.isChecked() else "before",
                 crawl_count=self.crawl_count_spin.value(),
-                agents_md_path=self.agents_md_path,
+                agents_md_path=self.agents_md_path if save_agents_md else defaults.agents_md_path,
+                image_prompt_name=self.image_prompt_combo.currentData() if save_image_prompt else defaults.image_prompt_name,
                 ai_model=self.ai_model_combo.currentData(),
                 account_id=self.account_combo.currentData(),
             )
@@ -1003,6 +1021,7 @@ class InputTab(QWidget):
             search_images_download=self.search_download_checkbox.isChecked(),
             search_images_timing="after" if self.search_timing_after_radio.isChecked() else "before",
             agents_md_path=self.agents_md_path,
+            image_prompt_name=self.image_prompt_combo.currentData(),
             review_draft=self.review_draft_checkbox.isChecked(),
             reuse_work_dir=self.selected_reuse_dir,
             ai_model=self.ai_model_combo.currentData(),
@@ -1078,7 +1097,7 @@ class TaskEditDialog(QDialog):
         self.account_manage_button = QPushButton("계정 관리…")
         self.account_manage_button.clicked.connect(lambda: _open_account_manager(self, self.account_combo))
 
-        self.generate_images_checkbox = QCheckBox("AI 실사 이미지 생성(블로그 글 작성 후 위임)")
+        self.generate_images_checkbox = QCheckBox("본문 이미지 가공·생성")
         self.generate_images_checkbox.setChecked(
             task.generate_images if task is not None else image_defaults.generate_images
         )
@@ -1137,10 +1156,14 @@ class TaskEditDialog(QDialog):
 
         self.search_status_label = QLabel("")
 
-        self.agents_md_path: str | None = task.agents_md_path if task is not None else None
+        self.agents_md_path: str | None = task.agents_md_path if task is not None else image_defaults.agents_md_path
         self.agents_md_combo = QComboBox()
         _populate_agents_md_combo(self.agents_md_combo, self.agents_md_path)
         self.agents_md_combo.currentIndexChanged.connect(self._on_agents_md_selected)
+        self.image_prompt_combo = ImagePromptCombo(
+            self.ai_model_combo, task.image_prompt_name if task is not None else image_defaults.image_prompt_name
+        )
+        self.accepted.connect(self._save_prompt_defaults)
 
 
         self.comment_edit = QTextEdit(task.comment if task is not None else "")
@@ -1177,7 +1200,8 @@ class TaskEditDialog(QDialog):
         generate_images_row = QHBoxLayout()
         generate_images_row.addWidget(self.generate_images_checkbox)
         generate_images_row.addWidget(self.image_gen_count_spin)
-        generate_images_row.addStretch()
+        generate_images_row.addWidget(QLabel("프롬프트"))
+        generate_images_row.addWidget(self.image_prompt_combo, 1)
 
         search_images_row = QHBoxLayout()
         search_images_row.addWidget(self.search_images_checkbox)
@@ -1329,6 +1353,12 @@ class TaskEditDialog(QDialog):
     def _on_agents_md_selected(self, _index: int) -> None:
         self.agents_md_path = self.agents_md_combo.currentData()
 
+    def _save_prompt_defaults(self) -> None:
+        defaults = pipeline.load_input_defaults()
+        defaults.agents_md_path = self.agents_md_path
+        defaults.image_prompt_name = self.image_prompt_combo.currentData()
+        pipeline.save_input_defaults(defaults)
+
     def _save_image_defaults(self) -> None:
         """이미지 생성/검색 사용 여부·장수, AI 실행기/모델, 발행 계정을 input_defaults.json에
         저장해 다음 "새 태스크"에도 같은 값이 기본으로 뜨게 한다(사용자 요청). agents_md_path
@@ -1357,6 +1387,7 @@ class TaskEditDialog(QDialog):
             "search_images_download": self.search_download_checkbox.isChecked(),
             "search_images_timing": "after" if self.search_timing_after_radio.isChecked() else "before",
             "agents_md_path": self.agents_md_path,
+            "image_prompt_name": self.image_prompt_combo.currentData(),
             "ai_model": self.ai_model_combo.currentData(),
             "account_id": self.account_combo.currentData(),
         }
@@ -1470,13 +1501,13 @@ class StyleTaskEditDialog(TaskEditDialog):
         }
 
     def get_task_item(self):
-        from style_multitask.models import StyleTaskItem
+        from source.style_multitask.models import StyleTaskItem
         keyword = self.keyword_edit.text().strip()
         return StyleTaskItem(task_id=self._task_id, label=self.label_edit.text().strip() or keyword,
                              keyword=keyword, **self._shared_task_kwargs())
 
     def get_task_items(self):
-        from style_multitask.models import StyleTaskItem
+        from source.style_multitask.models import StyleTaskItem
         if not self.bulk_mode_checkbox.isChecked():
             return [self.get_task_item()]
         return [StyleTaskItem(task_id=pipeline.new_task_id(), label=keyword, keyword=keyword,
@@ -1519,7 +1550,7 @@ class BulkQueueEditDialog(QDialog):
         self.account_manage_button = QPushButton("계정 관리…")
         self.account_manage_button.clicked.connect(self._on_manage_accounts_clicked)
 
-        self.generate_images_checkbox = QCheckBox("AI 실사 이미지 생성(블로그 글 작성 후 위임)")
+        self.generate_images_checkbox = QCheckBox("본문 이미지 가공·생성")
         self.generate_images_checkbox.setChecked(seed.generate_images)
         self.image_gen_count_spin = QSpinBox()
         self.image_gen_count_spin.setRange(1, 10)
@@ -1554,6 +1585,7 @@ class BulkQueueEditDialog(QDialog):
         self.agents_md_combo = QComboBox()
         _populate_agents_md_combo(self.agents_md_combo, self.agents_md_path)
         self.agents_md_combo.currentIndexChanged.connect(self._on_agents_md_selected)
+        self.image_prompt_combo = ImagePromptCombo(self.ai_model_combo, seed.image_prompt_name)
 
 
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -1579,7 +1611,8 @@ class BulkQueueEditDialog(QDialog):
         generate_images_row = QHBoxLayout()
         generate_images_row.addWidget(self.generate_images_checkbox)
         generate_images_row.addWidget(self.image_gen_count_spin)
-        generate_images_row.addStretch()
+        generate_images_row.addWidget(QLabel("프롬프트"))
+        generate_images_row.addWidget(self.image_prompt_combo, 1)
 
         search_images_row = QHBoxLayout()
         search_images_row.addWidget(self.search_images_checkbox)
@@ -1644,11 +1677,12 @@ class BulkQueueEditDialog(QDialog):
         context.search_images_download = self.search_download_checkbox.isChecked()
         context.search_images_timing = "after" if self.search_timing_after_radio.isChecked() else "before"
         context.agents_md_path = self.agents_md_path
+        context.image_prompt_name = self.image_prompt_combo.currentData()
         return context
 
 
 class AgentsEditorTab(QWidget):
-    """agents/ 폴더의 AGENTS.md 템플릿을 골라 조회·편집·저장·취소할 수 있는 탭.
+    """작성 지침 또는 이미지 프롬프트 템플릿을 조회·편집·저장·취소하는 탭.
 
     저장은 "저장" 버튼을 명시적으로 눌렀을 때만 수행한다(자동 저장 없음).
     AGENTS.md의 문체/폴더 규칙 등 내용 자체는 이 탭이 파싱·재구성하지 않고,
@@ -1658,15 +1692,17 @@ class AgentsEditorTab(QWidget):
 
     file_created = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, image_prompts: bool = False) -> None:
         super().__init__(parent)
+        self._image_prompts = image_prompts
+        self._file_label = "이미지 프롬프트" if image_prompts else "AGENTS.md"
 
         self.agents_file_combo = QComboBox()
         self._refresh_agents_file_choices()
         self.agents_file_combo.currentIndexChanged.connect(self._on_agents_file_selected)
 
         self._current_path: Path = Path(self.agents_file_combo.currentData())
-        self._original_content = agents_editor.load_agents_md(self._current_path)
+        self._original_content = self._load_content(self._current_path)
 
         self.text_edit = QTextEdit()
         self.text_edit.setPlainText(self._original_content)
@@ -1677,7 +1713,7 @@ class AgentsEditorTab(QWidget):
         self.cancel_button.clicked.connect(self._on_cancel)
 
         combo_row = QHBoxLayout()
-        combo_row.addWidget(QLabel("AGENTS.md 파일"))
+        combo_row.addWidget(QLabel(f"{self._file_label} 파일"))
         combo_row.addWidget(self.agents_file_combo, 1)
         self.new_button = QPushButton("새로 만들기")
         self.new_button.clicked.connect(self._on_new)
@@ -1689,23 +1725,55 @@ class AgentsEditorTab(QWidget):
 
         layout = QVBoxLayout(self)
         layout.addLayout(combo_row)
+        if self._image_prompts:
+            hint = QLabel(
+                "이미지의 스타일과 구도를 작성하세요. 앱이 이미지 개수, 도구, 저장 위치와 본문 삽입 형식을 지정합니다.\n"
+                f"기본 파일의 두 제목으로 실행별 지침을 나눌 수 있습니다. {config.IMAGE_PROMPT_TASK_MARKER}는 앱의 작업 지시가 들어가는 위치입니다."
+            )
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
         layout.addWidget(self.text_edit)
         layout.addLayout(button_row)
 
-    def _refresh_agents_file_choices(self) -> None:
-        """agents/ 폴더의 *.md 파일 전체를 이름순으로 나열한다(기본 AGENTS.md 포함).
+    def _refresh_agents_file_choices(self, current_path: Path | None = None) -> None:
+        """Fill the editor with concrete file paths, with the default image preset first."""
+        combo = self.agents_file_combo
+        with QSignalBlocker(combo):
+            combo.clear()
+            if self._image_prompts:
+                default = config.IMAGE_PROMPTS_DIR / config.IMAGE_PROMPT_DEFAULT_NAME
+                combo.addItem(f"기본값 ({default.name})", str(default))
+                for md_file in config.list_image_prompt_files():
+                    if md_file != default:
+                        combo.addItem(md_file.name, str(md_file))
+            else:
+                for md_file in config.list_agents_md_files():
+                    combo.addItem(md_file.stem, str(md_file))
+                if combo.count() == 0:
+                    combo.addItem(config.AGENTS_MD_PATH.stem, str(config.AGENTS_MD_PATH))
+                common_path = config.AGENTS_DIR / config.COMMON_AGENTS_RELATIVE_PATH
+                if common_path.is_file():
+                    combo.addItem(f"공통 필수 지침 ({common_path.name})", str(common_path))
+            if current_path is not None:
+                index = combo.findData(str(current_path))
+                if index < 0:
+                    combo.addItem(current_path.stem, str(current_path))
+                    index = combo.count() - 1
+                combo.setCurrentIndex(index)
 
-        입력 탭의 agents_md_combo(_populate_agents_md_combo)와 달리 여기서는 "기본값"
-        플레이스홀더 항목이 필요 없다 — 편집 대상은 항상 구체적인 파일 경로여야 하므로
-        agents/AGENTS.md 자체도 목록에 그대로 넣는다.
-        """
-        self.agents_file_combo.blockSignals(True)
-        self.agents_file_combo.clear()
-        for md_file in config.list_agents_md_files():
-            self.agents_file_combo.addItem(md_file.stem, str(md_file))
-        if self.agents_file_combo.count() == 0:
-            self.agents_file_combo.addItem(config.AGENTS_MD_PATH.stem, str(config.AGENTS_MD_PATH))
-        self.agents_file_combo.blockSignals(False)
+    def refresh_agents_files(self) -> None:
+        self._refresh_agents_file_choices(self._current_path)
+
+    def _load_content(self, path: Path) -> str:
+        if self._image_prompts and path == config.IMAGE_PROMPTS_DIR / config.IMAGE_PROMPT_DEFAULT_NAME:
+            path = config.image_prompt_default_path()
+        try:
+            return agents_editor.load_agents_md(path)
+        except (OSError, UnicodeError):
+            if not self._image_prompts:
+                raise
+            logger.warning("이미지 프롬프트 파일을 읽을 수 없음: %s", path)
+            return ""
 
     def _select_combo_path(self, path: Path) -> None:
         idx = self.agents_file_combo.findData(str(path))
@@ -1718,36 +1786,45 @@ class AgentsEditorTab(QWidget):
         if self.text_edit.toPlainText() != self._original_content:
             reply = QMessageBox.question(
                 self,
-                "AGENTS.md 편집",
+                f"{self._file_label} 편집",
                 "저장하지 않은 변경사항이 있습니다. 무시하고 다른 파일로 전환할까요?",
             )
             if reply != QMessageBox.StandardButton.Yes:
                 self._select_combo_path(self._current_path)
                 return
         self._current_path = new_path
-        self._original_content = agents_editor.load_agents_md(new_path)
+        self._original_content = self._load_content(new_path)
         self.text_edit.setPlainText(self._original_content)
 
     def _on_save(self) -> None:
         content = self.text_edit.toPlainText()
-        agents_editor.save_agents_md(content, self._current_path)
+        try:
+            if self._image_prompts:
+                self._current_path.parent.mkdir(parents=True, exist_ok=True)
+            agents_editor.save_agents_md(content, self._current_path)
+        except OSError as exc:
+            QMessageBox.warning(self, "저장 실패", str(exc))
+            return
         self._original_content = content
 
     def _on_new(self) -> None:
         name, accepted = QInputDialog.getText(
-            self, "AGENTS.md 새로 만들기", "파일 이름 (.md는 자동으로 붙습니다):"
+            self, f"{self._file_label} 새로 만들기", "파일 이름 (.md는 자동으로 붙습니다):"
         )
         if not accepted:
             return
         if self.text_edit.toPlainText() != self._original_content:
             reply = QMessageBox.question(
-                self, "AGENTS.md 새로 만들기",
+                self, f"{self._file_label} 새로 만들기",
                 "저장하지 않은 변경사항이 있습니다. 무시하고 새 파일로 전환할까요?",
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
         try:
-            path = agents_editor.create_agents_md(name)
+            if self._image_prompts:
+                path = agents_editor.create_agents_md(name, directory=config.IMAGE_PROMPTS_DIR)
+            else:
+                path = agents_editor.create_agents_md(name)
         except FileExistsError:
             QMessageBox.warning(self, "생성 실패", "같은 이름의 파일이 이미 있습니다. 다른 이름을 입력해 주세요.")
             return
@@ -1764,6 +1841,80 @@ class AgentsEditorTab(QWidget):
 
     def _on_cancel(self) -> None:
         self.text_edit.setPlainText(self._original_content)
+
+
+class MobileDraftPreview(QTextBrowser):
+    """Render a narrow reading column without changing the source Markdown."""
+
+    def __init__(self):
+        super().__init__()
+        self.setOpenExternalLinks(False)
+        self.setOpenLinks(False)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self.setStyleSheet("QTextBrowser { background: white; color: #222; border: none; }")
+        font = self.font()
+        font.setFamilies(["NanumGothic", "Malgun Gothic", "sans-serif"])
+        font.setPixelSize(15)
+        self.setFont(font)
+        self.document().setDocumentMargin(20)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+
+    def set_mobile_width(self, pixels):
+        self.setMaximumWidth(pixels + self.verticalScrollBar().sizeHint().width())
+
+    def render_draft(self, markdown, *, reset_scroll=False):
+        scroll = self.verticalScrollBar()
+        position = 0 if reset_scroll else scroll.value()
+        self.setMarkdown(markdown)
+        doc = self.document()
+        full_width = QTextLength(QTextLength.Type.PercentageLength, 100)
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        block = doc.begin()
+        while block.isValid():
+            cursor.setPosition(block.position())
+            table = cursor.currentTable()
+            if table and table.firstPosition() == block.position():
+                style = table.format()
+                style.setWidth(full_width)
+                style.setCellPadding(5)
+                style.setCellSpacing(0)
+                style.setBorderCollapse(True)
+                style.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+                style.setBorderBrush(QBrush(QColor("#dadde1")))
+                table.setFormat(style)
+            fmt = block.blockFormat()
+            level = fmt.headingLevel()
+            has_image = False
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                char = fragment.charFormat()
+                if char.isImageFormat():
+                    has_image = True
+                    char = char.toImageFormat()
+                    char.setMaximumWidth(full_width)
+                elif level:
+                    char.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+                    char.setProperty(QTextFormat.Property.FontPixelSize, 24 if level == 1 else 19)
+                else:
+                    it += 1
+                    continue
+                if fragment.length():
+                    cursor.setPosition(fragment.position())
+                    cursor.setPosition(fragment.position() + fragment.length(), QTextCursor.MoveMode.KeepAnchor)
+                    cursor.setCharFormat(char)
+                it += 1
+            if not has_image:
+                line_height = 34 if level == 1 else 29 if level else 23 if table else 27
+                fmt.setLineHeight(line_height, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+            fmt.setTopMargin(0 if table else (22 if level == 2 else 0))
+            fmt.setBottomMargin(0 if table else 16)
+            cursor.setBlockFormat(fmt)
+            block = block.next()
+        cursor.endEditBlock()
+        scroll.setValue(position)
 
 
 class DraftReviewTab(QWidget):
@@ -1788,9 +1939,12 @@ class DraftReviewTab(QWidget):
         self.path_label = QLabel("")
         self.path_label.setWordWrap(True)
         self.text_edit = QTextEdit()
-        self.preview = QTextBrowser()
-        self.preview.setOpenExternalLinks(False)
-        self.preview.setOpenLinks(False)
+        self.preview = MobileDraftPreview()
+        self.mobile_width = QSpinBox()
+        self.mobile_width.setRange(320, 480)
+        self.mobile_width.setSuffix(" px")
+        self.mobile_width.valueChanged.connect(self.preview.set_mobile_width)
+        self.mobile_width.setValue(390)
         self.text_edit.textChanged.connect(self._refresh_preview)
         self.save_button = QPushButton("MD 저장")
         self.send_button = QPushButton("저장 후 네이버 임시저장")
@@ -1799,12 +1953,25 @@ class DraftReviewTab(QWidget):
         self.send_button.clicked.connect(self._send)
         self.cancel_button.clicked.connect(self._cancel)
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        for title, widget in (("Markdown 편집", self.text_edit), ("미리보기", self.preview)):
+        for title, widget in (("Markdown 편집", self.text_edit), ("모바일 미리보기", self.preview)):
             panel = QWidget()
             panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             column = QVBoxLayout(panel)
-            column.addWidget(QLabel(title))
-            column.addWidget(widget, 1)
+            if widget is self.preview:
+                header = QHBoxLayout()
+                header.addStretch()
+                header.addWidget(QLabel(title))
+                header.addWidget(self.mobile_width)
+                header.addStretch()
+                column.addLayout(header)
+                body = QHBoxLayout()
+                body.addStretch()
+                body.addWidget(widget, 1)
+                body.addStretch()
+                column.addLayout(body, 1)
+            else:
+                column.addWidget(QLabel(title))
+                column.addWidget(widget, 1)
             splitter.addWidget(panel)
         splitter.setSizes([500, 500])
         row = QHBoxLayout()
@@ -1814,7 +1981,7 @@ class DraftReviewTab(QWidget):
         layout.addWidget(self.status_label)
         layout.addWidget(self.path_label)
         layout.addWidget(splitter, 1)
-        layout.addWidget(QLabel("미리보기는 제목·본문·이미지 확인용이며 네이버 편집기와 차이가 있을 수 있습니다."))
+        layout.addWidget(QLabel("모바일 미리보기는 본문 15px 기준입니다. 기기와 네이버 앱의 글꼴 설정에 따라 줄바꿈이 달라질 수 있습니다."))
         layout.addLayout(row)
         self._set_active(False)
 
@@ -1864,7 +2031,7 @@ class DraftReviewTab(QWidget):
         self._set_active(True)
 
     def _refresh_preview(self):
-        self.preview.setMarkdown(self.text_edit.toPlainText())
+        self.preview.render_draft(self.text_edit.toPlainText(), reset_scroll=self._loading_draft)
         if not self._loading_draft and self._recovery_path is not None and not self._publishing:
             self._recovery_timer.start()
         if self.worker:
@@ -2065,10 +2232,9 @@ class PipelineWorker(QThread):
             # An incomplete generation cannot be resumed safely. Start a new
             # isolated run, leaving all files from the interrupted run intact.
             logger.info("완성된 초안 복원 지점이 없어 기존 파일을 보존하고 새 작업으로 다시 시작합니다.")
-            self.context.reuse_work_dir = None
         if self.context.workflow_kind == "style":
             try:
-                from style_multitask.runner import run_style_pipeline
+                from source.style_multitask.runner import run_style_pipeline
                 result = run_style_pipeline(
                     self.context,
                     on_step=report_step,
@@ -2134,7 +2300,6 @@ _PUBLISH_QUEUE_LABELS = {
     'retry': '초안 준비됨 · 임시저장 재시도',
     'editor': '작성 탭 확인 · 기존 초안 있음',
     'unknown': '저장 여부 확인 필요',
-    'saved': '임시저장 완료 · 네이버에서 발행 대기',
     'missing': '초안 파일 확인 필요',
 }
 
@@ -2165,6 +2330,7 @@ def _job_to_task_item(job: QueuedJob) -> TaskItem:
         search_images_download=ctx.search_images_download,
         search_images_timing=ctx.search_images_timing,
         agents_md_path=ctx.agents_md_path,
+        image_prompt_name=ctx.image_prompt_name,
         ai_model=ctx.ai_model,
         account_id=ctx.account_id,
         resume_work_dir=str(ctx.work_dir or ctx.resume_work_dir) if (ctx.work_dir or ctx.resume_work_dir) else None,
@@ -2190,6 +2356,7 @@ def _job_info_text(job: QueuedJob) -> str:
             f"발행 계정: {pipeline.account_label(ctx.account_id)}",
             f"크롤링: 항상 사용 ({ctx.crawl_count}건)",
             "AI 이미지 생성: 첫 글 이미지 수에 맞춰 자동 결정 (최대 15장)",
+            f"이미지 프롬프트: {ctx.image_prompt_name or config.IMAGE_PROMPT_DEFAULT_NAME}",
             "AGENTS.md: 첫 글 분석 결과로 작업별 자동 생성",
             "작성 관점: 방문 전 조사, 원문 복사 금지",
             "네이버 로그인: 수동",
@@ -2203,6 +2370,7 @@ def _job_info_text(job: QueuedJob) -> str:
             f"발행 계정: {pipeline.account_label(ctx.account_id)}",
             f"크롤링: {'사용 (' + str(ctx.crawl_count) + '건)' if ctx.use_crawling else '사용 안 함'}",
             f"AI 이미지 생성: {'사용 (' + str(ctx.image_gen_count) + '장)' if ctx.generate_images else '사용 안 함'}",
+            f"이미지 프롬프트: {ctx.image_prompt_name or config.IMAGE_PROMPT_DEFAULT_NAME}",
             f"AGENTS.md: {ctx.agents_md_path or '기본값'}",
             f"이미지: {len(ctx.image_paths)}장",
             "네이버 로그인: 수동",
@@ -2234,19 +2402,22 @@ class JobQueueManager(QObject):
         self._reviews: dict[int, dict] = {}
         self._next_id = 1
         self._shutting_down = False
+        self._paused_for_session_shutdown = False
 
     def restore(self) -> None:
         """Restore queued jobs and discover earlier failed saves with verified drafts."""
         saved = pipeline.load_queue_state()
         known = {task.checkpoint_id for task in saved}
         imported = [task for task in pipeline.recoverable_tasks() if task.checkpoint_id not in known]
-        saved.extend(imported)
-        for task in saved:
+        queue_changed = bool(imported)
+        for task in [*saved, *imported]:
             context = task.to_pipeline_context()
             job = QueuedJob(self._next_id, task.label, context)
             checkpoint = pipeline.load_resume_checkpoint(context)
             if checkpoint is not None:
-                if pipeline.dismissed_checkpoint(context, checkpoint[0]).exists():
+                if (pipeline.dismissed_checkpoint(context, checkpoint[0]).exists()
+                        or pipeline.publish_recovery_state(*checkpoint) == 'saved'):
+                    queue_changed = True
                     continue
                 self._park_completed_draft(job, checkpoint)
             elif context.resume_only:
@@ -2254,9 +2425,9 @@ class JobQueueManager(QObject):
             else:
                 self._pending.append(job)
             self._next_id += 1
-        if imported:
+        if queue_changed:
             self._persist()
-        if saved:
+        if saved or imported:
             self.changed.emit()
 
     def _park_completed_draft(self, job: QueuedJob, checkpoint, result: dict | None = None) -> None:
@@ -2281,11 +2452,14 @@ class JobQueueManager(QObject):
         job = entry['job']
         work_dir = job.context.resume_work_dir
         pipeline.resolve_publish_uncertainty(work_dir, entry['path'], saved=saved)
-        self._park_completed_draft(job, (work_dir, entry['path']))
-        if not saved:
-            self._reviews[job_id]['recovery'] = 'retry'
-            job.status = _PUBLISH_QUEUE_LABELS['retry']
+        if saved:
+            del self._reviews[job_id]
+            job.status = '완료'
+        else:
+            self._park_completed_draft(job, (work_dir, entry['path']))
         self._persist()
+        if saved:
+            self.job_done.emit(job_id, {'steps': {'publish': {'status': 'success'}}})
         self.changed.emit()
         return True
 
@@ -2320,6 +2494,7 @@ class JobQueueManager(QObject):
         restore()로 복원돼 auto_start=False로 대기열에만 쌓인 작업을 사용자가
         "멀티 작업" 탭의 시작 버튼으로 명시적으로 시작시킬 때 쓴다.
         """
+        self._paused_for_session_shutdown = False
         self._start_next_if_idle(retry_drafts=True)
 
     def current_job(self) -> QueuedJob | None:
@@ -2493,7 +2668,7 @@ class JobQueueManager(QObject):
         return None
 
     def _start_next_if_idle(self, *, retry_drafts=False) -> None:
-        if self._shutting_down or self._current is not None:
+        if self._shutting_down or self._paused_for_session_shutdown or self._current is not None:
             return
 
         job = self._next_retry_job() if retry_drafts else None
@@ -2582,12 +2757,26 @@ class JobQueueManager(QObject):
             return
         finished_job = self._current if is_current else review['job']
         finished_worker = self._worker if is_current else review['worker']
+        checkpoint = pipeline.load_resume_checkpoint(finished_job.context)
+        auto_retry = getattr(finished_worker, 'auto_retry', False) is True
+        steps = result.get('steps', {})
+        generation = steps.get('generate', {})
+        session_shutdown = (
+            is_current and generation.get('status') == 'failed'
+            and generation.get('error') == pipeline.GENERATION_SESSION_SHUTDOWN_ERROR
+        )
+        if session_shutdown:
+            self._paused_for_session_shutdown = True
+        canceled = any(step.get('status') == 'canceled' for step in steps.values())
+        recovery_result = None if auto_retry and canceled else result
+        recovery = pipeline.publish_recovery_state(*checkpoint, recovery_result) if checkpoint else ''
+        if recovery == 'saved' and steps.get('publish', {}).get('status') != 'success':
+            result = {**result, 'steps': {**steps, 'publish': {'status': 'success'}}}
         steps = result.get("steps", {}).values()
         canceled = any(step.get("status") == "canceled" for step in steps)
         failed = any(step.get("status") == "failed" for step in steps)
         completed = (not canceled and
                      (not failed or result.get('steps', {}).get('publish', {}).get('status') == 'success'))
-        auto_retry = getattr(finished_worker, 'auto_retry', False) is True
         # A restored review job has no running worker until the user double-clicks
         # it. That worker may fail while checking the login session, before it
         # reaches request_review(). Keep the saved draft in the review list in
@@ -2596,7 +2785,7 @@ class JobQueueManager(QObject):
         # "취소 중…", and sending the draft changes it to "임시저장 중", so those
         # paths still finish normally below.
         if (review is not None and finished_job.status == "확인 필요" and (failed or canceled)
-                and pipeline.load_resume_checkpoint(finished_job.context) is not None):
+                and checkpoint is not None and recovery != 'saved'):
             if finished_worker is not None:
                 finished_worker.wait()
             review['worker'] = None
@@ -2619,12 +2808,19 @@ class JobQueueManager(QObject):
             finished_worker.wait()
         if is_current:
             self._worker = None
+        if session_shutdown:
+            if finished_job.context.work_dir is not None:
+                finished_job.context.resume_work_dir = finished_job.context.work_dir
+            finished_job.status = "대기"
+            self._pending.insert(0, finished_job)
+            self._persist()
+            self.changed.emit()
+            logger.warning("Windows 세션 종료로 대기열을 일시 중지했습니다. ‘대기 작업 시작’으로 재개할 수 있습니다.")
+            return
         checkpoint = pipeline.load_resume_checkpoint(finished_job.context)
         if checkpoint is not None:
-            work_dir, draft = checkpoint
-            recovery_result = None if auto_retry and canceled else result
-            recovery = pipeline.publish_recovery_state(work_dir, draft, recovery_result)
-            if (recovery and (not canceled or auto_retry or recovery in ('unknown', 'saved')) and
+            work_dir, _ = checkpoint
+            if (recovery and recovery != 'saved' and (not canceled or auto_retry or recovery == 'unknown') and
                     not pipeline.dismissed_checkpoint(finished_job.context, work_dir).exists()):
                 self._park_completed_draft(finished_job, checkpoint, recovery_result)
                 self._persist()
@@ -2637,7 +2833,7 @@ class JobQueueManager(QObject):
             self.changed.emit()
             self._start_next_if_idle()
             return
-        if self._shutting_down:
+        if self._shutting_down and recovery != 'saved':
             # Closing the application pauses the current job; explicit cancel
             # through the queue remains a separate operation.
             if is_current:
@@ -2864,6 +3060,7 @@ class RunLogTab(QWidget):
         추가됨). "(새 폴더 생성)"이 선택돼 있으면 기존과 동일하게 새 폴더를 만든다.
         """
         if self.context is not None:
+            self.context.image_prompt_name = self.input_tab.image_prompt_combo.currentData()
             return self.context
 
         context = self.input_tab.to_pipeline_context()
@@ -2937,6 +3134,7 @@ class RunLogTab(QWidget):
         current_image_paths = list(self.input_tab.image_drop_list.image_paths)
         for p in current_image_paths:
             shutil.copy2(p, images_dir_path / Path(p).name)
+        pipeline.remember_reference_attachments(self.work_dir, current_image_paths)
 
         self.context.image_paths = current_image_paths
         if current_image_paths:
@@ -3030,19 +3228,21 @@ class RunLogTab(QWidget):
 
         work_dir = self.work_dir
         blog_txts = self.blog_txts
-        self.step_worker = StepWorker(lambda: pipeline.run_generation(context, work_dir, blog_txts))
-        self.step_worker.finished_signal.connect(self._on_generate_only_finished)
-        self.step_worker.start()
+        worker = StepWorker(lambda: pipeline.run_generation(context, work_dir, blog_txts, worker.cancel_event))
+        self.step_worker = worker
+        worker.finished_signal.connect(self._on_generate_only_finished)
+        worker.start()
 
     def _on_generate_only_finished(self, result: object) -> None:
         assert isinstance(result, tuple)
         status, md_path, generated_paths = result
-        self.md_path = md_path
+        self.md_path = md_path if status == "success" else None
         self._set_step_status("generate", status)
         self.log_view.append(
             f"[AI 글작성만 실행] 완료: {status}, md_path={md_path}"
             + (f" (이미지 {len(generated_paths)}장 함께 생성됨)" if generated_paths else "")
         )
+        self._show_image_generation_note()
         self.generate_button.setEnabled(True)
 
     def _on_image_gen_only_clicked(self) -> None:
@@ -3071,7 +3271,8 @@ class RunLogTab(QWidget):
 
         work_dir = self.work_dir
         md_path = self.md_path
-        self.step_worker = StepWorker(lambda: pipeline.run_image_generation(context, work_dir, md_path))
+        worker = StepWorker(lambda: pipeline.run_image_generation(context, work_dir, md_path, worker.cancel_event))
+        self.step_worker = worker
         self.step_worker.finished_signal.connect(self._on_image_gen_only_finished)
         self.step_worker.start()
 
@@ -3080,7 +3281,20 @@ class RunLogTab(QWidget):
         status, generated_paths = result
         self._set_step_status("image_gen", status)
         self.log_view.append(f"[이미지 생성만 실행] 완료: {status} (생성된 이미지 {len(generated_paths)}장)")
+        if status not in {"skipped", "canceled"}:
+            self._show_image_generation_note()
         self.image_gen_button.setEnabled(True)
+
+    def _show_image_generation_note(self) -> None:
+        if self.work_dir is None:
+            return
+        error_path = config.output_dir(self.work_dir) / "image_generation_error.txt"
+        if error_path.is_file():
+            try:
+                note = error_path.read_text(encoding="utf-8").splitlines()[0]
+            except (OSError, UnicodeError, IndexError):
+                return
+            self.log_view.append(f"[이미지 결과] {note} ({error_path})")
 
     def _resolve_md_path_for_publish(self) -> Path | None:
         """발행할 md를 찾는다. work_dir 최상위(run_generation의 기본 저장 위치)를 먼저
@@ -3088,13 +3302,19 @@ class RunLogTab(QWidget):
         if self.md_path is not None and self.md_path.exists():
             return self.md_path
         assert self.work_dir is not None
-        md_files = sorted(self.work_dir.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        md_files = sorted(
+            (path for path in self.work_dir.glob("*.md") if path.name.lower() != "agents.md"),
+            key=lambda path: path.stat().st_mtime, reverse=True,
+        )
         if md_files:
             return md_files[0]
         output_dir_path = config.output_dir(self.work_dir)
         if not output_dir_path.exists():
             return None
-        md_files = sorted(output_dir_path.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        md_files = sorted(
+            (path for path in output_dir_path.glob("*.md") if path.name.lower() != "agents.md"),
+            key=lambda path: path.stat().st_mtime, reverse=True,
+        )
         return md_files[0] if md_files else None
 
     def _on_publish_only_clicked(self) -> None:
@@ -3109,6 +3329,10 @@ class RunLogTab(QWidget):
             return
 
         assert self.work_dir is not None
+        if pipeline.draft_review_blocked(md_path, self.work_dir):
+            self._set_step_status("publish", "failed")
+            self.log_view.append(f"[블로그 발행만 실행] {pipeline.DRAFT_REVIEW_BLOCKED}")
+            return
         self.publish_button.setEnabled(False)
         self._set_step_status("publish", "running")
         self.log_view.append(f"[블로그 발행만 실행] 시작 (수동 로그인, 임시저장으로 진행): {md_path}")
@@ -3394,7 +3618,6 @@ class MultiTaskTab(QWidget):
                     'retry': '진행 중인 작업이 완료되면 기존 초안으로 자동 재시도합니다. 더블클릭하여 직접 검토할 수도 있습니다.',
                     'editor': '더블클릭하여 이전 작성 탭 확인 안내를 여세요.',
                     'unknown': '더블클릭하여 네이버 임시저장 목록에서 확인한 결과를 기록하세요.',
-                    'saved': '더블클릭하여 네이버에서 최종 발행하는 방법을 확인하세요.',
                     'missing': '작업 폴더에 복원 기록이 가리키는 Markdown 파일이 있는지 확인하세요.',
                 }.get(self.job_queue.review_recovery(job.job_id), '더블클릭하여 초안을 검토하세요.')
                 item.setToolTip(job.status if job.status in ('임시저장 중', '취소 중…') else hint)
@@ -3427,10 +3650,7 @@ class MultiTaskTab(QWidget):
         job_id = item.data(Qt.ItemDataRole.UserRole)
         if self.job_queue.is_review_job(job_id):
             state = self.job_queue.review_recovery(job_id)
-            if state == 'saved':
-                QMessageBox.information(self, '네이버에서 발행 대기',
-                                        '네이버 블로그 글쓰기 화면의 임시저장 목록에서 해당 글을 열어 발행하세요.')
-            elif state == 'unknown':
+            if state == 'unknown':
                 self._confirm_save_status(job_id)
             elif state == 'missing':
                 QMessageBox.warning(self, '초안 파일 확인 필요',
@@ -3461,7 +3681,10 @@ class MultiTaskTab(QWidget):
         updated.connect_affiliate_links = pipeline.present_connect_affiliate_links(
             updated.comment, job.context.connect_affiliate_links
         )
-        if self.job_queue.update_pending(job_id, updated.to_pipeline_context(), updated.label):
+        context = updated.to_pipeline_context()
+        if context.workflow_kind == "style":
+            context.image_prompt_name = job.context.image_prompt_name
+        if self.job_queue.update_pending(job_id, context, updated.label):
             self.log_view.append(f"[작업 편집] 작업 #{job_id} 설정이 변경되었습니다")
 
     def _confirm_save_status(self, job_id: int) -> None:
@@ -3590,6 +3813,9 @@ class MultiTaskTab(QWidget):
         canceled = any(step.get("status") == "canceled" for step in result.get("steps", {}).values())
         outcome = "취소됨" if canceled else ("실패" if failed else ("수동 발행 대기" if any(step.get("status") == "manual_ready" for step in result.get("steps", {}).values()) else "완료"))
         self.log_view.append(f"[작업 #{job_id}] {outcome}")
+        warning = result.get("steps", {}).get("publish", {}).get("warning")
+        if warning:
+            self.log_view.append(f"[작업 #{job_id}] 임시저장 완료 · {warning}")
         if failed:
             for step in result.get("steps", {}).values():
                 if step.get("status") == "failed" and step.get("error"):
@@ -3599,11 +3825,11 @@ class MultiTaskTab(QWidget):
 class StyleTaskManager(TaskManager):
     def __init__(self, parent: QObject | None = None) -> None:
         QObject.__init__(self, parent)
-        from style_multitask.storage import load_style_tasks
+        from source.style_multitask.storage import load_style_tasks
         self.tasks = load_style_tasks()
 
     def _persist(self) -> None:
-        from style_multitask.storage import save_style_tasks
+        from source.style_multitask.storage import save_style_tasks
         save_style_tasks(self.tasks)
         self.changed.emit()
 
@@ -3614,7 +3840,10 @@ class StyleMultiTaskTab(MultiTaskTab):
     ) -> None:
         super().__init__(job_queue, task_manager, parent)
         self.new_task_button.setText("새 스타일 분석 작업")
-        hint = QLabel("첫 검색 글 분석 → 작성 지침 자동 생성 → 글·이미지 작성\n이미지 수와 AGENTS.md는 직접 설정할 필요가 없습니다.")
+        hint = QLabel(
+            "첫 검색 글 분석 → 작성 지침 자동 생성 → 글·이미지 작성\n"
+            "이미지 수와 AGENTS.md는 자동으로 결정하며, 대기열 추가 시 입력 탭의 이미지 프롬프트를 사용합니다."
+        )
         hint.setWordWrap(True)
         self.layout().insertWidget(0, hint)
 
@@ -3626,8 +3855,7 @@ class StyleMultiTaskTab(MultiTaskTab):
             self.task_manager.add(dialog.get_task_item())
             return
         for task in dialog.get_task_items():
-            job = self.job_queue.enqueue(task.to_pipeline_context(), task.label)
-            self.log_view.append(f"[대기열에 추가] {task.label} (작업 #{job.job_id})")
+            self._enqueue_style_task(task)
 
     def _on_edit_task(self) -> None:
         task = self._selected_task()
@@ -3638,33 +3866,32 @@ class StyleMultiTaskTab(MultiTaskTab):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.task_manager.update(task.task_id, dialog.get_task_item())
 
+    def _enqueue_style_task(self, task) -> bool:
+        try:
+            context = task.to_pipeline_context()
+        except ValueError as exc:
+            self.log_view.append(f"[대기열에 추가 실패] {task.label}: {exc}")
+            return False
+        context.image_prompt_name = pipeline.load_input_defaults().image_prompt_name
+        job = self.job_queue.enqueue(context, task.label)
+        self.log_view.append(f"[대기열에 추가] {task.label} (작업 #{job.job_id})")
+        return True
+
     def _on_enqueue_selected(self) -> None:
         task = self._selected_task()
         if task is None:
             self.log_view.append("[대기열에 추가] 먼저 목록에서 태스크를 선택하세요")
             return
-        try:
-            context = task.to_pipeline_context()
-        except ValueError as exc:
-            self.log_view.append(f"[대기열에 추가 실패] {exc}")
-            return
-        job = self.job_queue.enqueue(context, task.label)
-        self.log_view.append(f"[대기열에 추가] {task.label} (작업 #{job.job_id})")
-        self.task_manager.remove(task.task_id)
+        if self._enqueue_style_task(task):
+            self.task_manager.remove(task.task_id)
 
     def _on_enqueue_all(self) -> None:
         if not self.task_manager.tasks:
             self.log_view.append("[전체 대기열에 추가] 저장된 태스크가 없습니다")
             return
         for task in list(self.task_manager.tasks):
-            try:
-                context = task.to_pipeline_context()
-            except ValueError as exc:
-                self.log_view.append(f"[대기열에 추가 실패] {task.label}: {exc}")
-                continue
-            job = self.job_queue.enqueue(context, task.label)
-            self.log_view.append(f"[대기열에 추가] {task.label} (작업 #{job.job_id})")
-            self.task_manager.remove(task.task_id)
+            if self._enqueue_style_task(task):
+                self.task_manager.remove(task.task_id)
 
     def _refresh_tasks(self) -> None:
         selected_id = self._selected_task_id()
@@ -3731,11 +3958,7 @@ class MainWindow(QMainWindow):
 
         self.input_tab = InputTab()
         self.agents_editor_tab = AgentsEditorTab()
-        self.agents_editor_tab.file_created.connect(
-            lambda: _populate_agents_md_combo(
-                self.input_tab.agents_md_combo, self.input_tab.agents_md_path
-            )
-        )
+        self.image_prompt_editor_tab = AgentsEditorTab(image_prompts=True)
         self.run_log_tab = RunLogTab(self.input_tab, self.job_queue)
         self.multi_task_tab = MultiTaskTab(self.job_queue, self.task_manager)
         self.style_multi_task_tab = StyleMultiTaskTab(self.job_queue, self.style_task_manager)
@@ -3748,6 +3971,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.input_tab, "입력")
         self.tabs.addTab(self.agents_editor_tab, "AGENTS.md 편집")
+        self.tabs.addTab(self.image_prompt_editor_tab, "이미지 프롬프트 편집")
         self.tabs.addTab(self.run_log_tab, "실행·로그")
         self.tabs.addTab(self.result_tab, "결과")
         self.tabs.addTab(self.style_multi_task_tab, "스타일 분석 멀티작업")
@@ -3794,6 +4018,15 @@ class MainWindow(QMainWindow):
         self.shopping_pages = shopping_ui.ShoppingPages(
             self.job_queue.enqueue, _populate_account_combo, _open_account_manager, _populate_agents_md_combo
         )
+        self.input_tab.image_prompt_combo.currentIndexChanged.connect(self._sync_shopping_image_prompt)
+        self.shopping_pages.image_prompt_combo.currentIndexChanged.connect(self._select_input_image_prompt)
+        self.blog_style_page = BlogStylePage()
+        self._close_after_blog_style = False
+        self.blog_style_page.analysis_finished.connect(self._finish_close_after_blog_style)
+        self.blog_style_page.file_created.connect(self.agents_editor_tab.refresh_agents_files)
+        self.blog_style_page.file_created.connect(self._refresh_writing_agents_choices)
+        self.agents_editor_tab.file_created.connect(self._refresh_writing_agents_choices)
+        self.image_prompt_editor_tab.file_created.connect(self._refresh_image_prompt_choices)
         self.navigation = QTreeWidget()
         self.navigation.setHeaderHidden(True)
         self.navigation.setMinimumWidth(180)
@@ -3806,17 +4039,20 @@ class MainWindow(QMainWindow):
         monetization = QTreeWidgetItem(self.navigation, ["수익화 글쓰기"])
         shopping = QTreeWidgetItem(monetization, ["네이버 커넥트"])
         settings = QTreeWidgetItem(self.navigation, ["설정"])
+        blog_style = QTreeWidgetItem(self.navigation, ["블로그 스타일 분석"])
         self.navigation.expandAll()
         self.pages = QStackedWidget()
         self.pages.addWidget(self.basic_page)
         self.pages.addWidget(self.shopping_pages.page)
         self.pages.addWidget(self.shopping_pages.settings_page)
         self.pages.addWidget(self.progress_page)
+        self.pages.addWidget(self.blog_style_page)
 
         def navigate(item, _previous):
             page = (self.shopping_pages.page if item in (monetization, shopping)
                     else self.shopping_pages.settings_page if item is settings
                     else self.progress_page if item is task_progress
+                    else self.blog_style_page if item is blog_style
                     else self.basic_page)
             self.pages.setCurrentWidget(page)
 
@@ -3835,6 +4071,27 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(outer)
 
         logger.info("MainWindow 초기화 완료: %d개 탭 생성", self.tabs.count())
+
+    def _refresh_writing_agents_choices(self) -> None:
+        _populate_agents_md_combo(self.input_tab.agents_md_combo, self.input_tab.agents_md_path)
+        connect_combo = self.shopping_pages.agents_combo
+        _populate_agents_md_combo(connect_combo, connect_combo.currentData())
+
+    def _refresh_image_prompt_choices(self) -> None:
+        for combo in (self.input_tab.image_prompt_combo, self.shopping_pages.image_prompt_combo):
+            populate_image_prompt_combo(combo, combo.currentData())
+
+    def _sync_shopping_image_prompt(self) -> None:
+        populate_image_prompt_combo(
+            self.shopping_pages.image_prompt_combo, self.input_tab.image_prompt_combo.currentData()
+        )
+
+    def _select_input_image_prompt(self) -> None:
+        combo = self.input_tab.image_prompt_combo
+        selected = self.shopping_pages.image_prompt_combo.currentData()
+        index = 0 if selected is None else combo.findData(selected)
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
     def _sync_summary_job(self) -> None:
         job = self.job_queue.current_job()
@@ -3889,18 +4146,26 @@ class MainWindow(QMainWindow):
         else:
             self.log_panel.update_progress(name, status)
 
-    def closeEvent(self, event) -> None:
-        """창을 닫기 전에 백그라운드 QThread(전체 실행 파이프라인/단독 단계 실행/로그인)가
-        실행 중인지 확인한다.
+    def _finish_close_after_blog_style(self) -> None:
+        if self._close_after_blog_style:
+            self.close()
 
-        이전에는 실행 중인 워커가 있어도 그냥 닫혀 버렸는데, 그러면 파이썬 인터프리터
-        종료 과정에서 아직 끝나지 않은 QThread에 대한 마지막 참조(self.job_queue._worker,
-        run_log_tab.step_worker, input_tab._prelogin_worker)가 사라지면서 "QThread:
-        Destroyed while thread is still running" 경고와 함께 앱이 죽는 문제가
-        _on_worker_finished와 같은 원인으로 재현됐다. 실행 중인 작업이 있으면 사용자에게
-        확인을 받고, 닫기로 하면 취소 신호를 보낸 뒤 각 워커가 실제로 끝날 때까지
-        wait()로 기다렸다가 닫는다.
-        """
+    def closeEvent(self, event) -> None:
+        """실행 중인 QThread가 모두 종료된 뒤 창을 닫는다."""
+        if self._close_after_blog_style:
+            if self.blog_style_page.active_worker() is not None:
+                event.ignore()
+                return
+            self._close_after_blog_style = False
+            self.centralWidget().setEnabled(True)
+        elif not self._prepare_close():
+            event.ignore()
+            return
+
+        logging.getLogger().removeHandler(self._log_handler)
+        super().closeEvent(event)
+
+    def _prepare_close(self) -> bool:
         running_workers: list[QThread] = []
         running_workers.extend(self.job_queue.active_workers())
         step_worker = self.run_log_tab.step_worker
@@ -3914,39 +4179,46 @@ class MainWindow(QMainWindow):
         if shopping_worker is not None:
             running_workers.append(shopping_worker)
 
-        if running_workers:
+        blog_style_active = self.blog_style_page.active_worker() is not None
+        if running_workers or blog_style_active:
+            warnings = []
+            if running_workers:
+                warnings.append("진행 중인 작업을 중단합니다. 보존된 대기열은 작업 진행 현황에서 이어서 시작할 수 있습니다.")
+            if blog_style_active:
+                warnings.append("진행 중인 블로그 스타일 분석을 취소합니다.")
             reply = QMessageBox.question(
                 self,
                 "실행 중인 작업이 있습니다",
-                "아직 끝나지 않은 작업(전체 실행/단계 실행/로그인)이 있습니다.\n"
-                "종료하면 진행 중인 작업을 중단하고 대기열에 보존합니다.\n"
-                "다시 실행할 때 작업 진행 현황에서 이어서 시작할 수 있습니다. 닫으시겠습니까?",
+                "\n".join([*warnings, "닫으시겠습니까?"]),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+                return False
             if not self.draft_review_tab.save_pending_edits():
-                event.ignore()
-                return
-            self.job_queue._shutting_down = True
-            self.job_queue.cancel_current()
-            self.job_queue.cancel_review_workers()
-            self.shopping_pages.cancel()
-            if step_worker is not None:
-                step_worker.cancel_event.set()
-            if prelogin_worker is not None:
-                prelogin_worker.cancel_event.set()
+                return False
+            self.blog_style_page.cancel_analysis()
+            if running_workers:
+                self.job_queue._shutting_down = True
+                self.job_queue.cancel_current()
+                self.job_queue.cancel_review_workers()
+                self.shopping_pages.cancel()
+                if step_worker is not None:
+                    step_worker.cancel_event.set()
+                if prelogin_worker is not None:
+                    prelogin_worker.cancel_event.set()
             for worker in running_workers:
                 worker.wait()
-            self.job_queue._persist()
+            if running_workers:
+                self.job_queue._persist()
+            if self.blog_style_page.active_worker() is not None:
+                self._close_after_blog_style = True
+                self.centralWidget().setEnabled(False)
+                return False
         elif not self.draft_review_tab.save_pending_edits():
-            event.ignore()
-            return
+            return False
 
-        logging.getLogger().removeHandler(self._log_handler)
-        super().closeEvent(event)
+        return True
 
     def _on_codex_auth_error(self, message: str) -> None:
         # codex exec 로그인 세션(refresh token) 만료 시 실패 원인이 로그에 묻혀 알아채기

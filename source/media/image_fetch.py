@@ -1,22 +1,73 @@
-"""웹에서 실제 이미지를 다운로드해 정사각형(1:1)으로 크롭하는 모듈.
-
-Claude 백엔드에는 codex의 $imagegen 같은 이미지 생성 도구가 없어(pipeline.py
-_build_inline_image_instruction 참조), AI에게 이미지를 만들게 하는 대신 글에 어울리는
-실제 이미지의 URL을 웹 검색으로 찾게 하고, 그 URL을 여기서 직접 다운로드해서 정사각형으로
-잘라 저장한다(사용자 요청).
-"""
+"""Verify and crop reference photos, and download images for legacy search flows."""
 
 import logging
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urldefrag, urljoin
 
 import requests
-from PIL import Image, UnidentifiedImageError
+from bs4 import BeautifulSoup
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 logger = logging.getLogger(__name__)
 
 _REQUEST_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; crawl_autowrite/1.0)"}
 _REQUEST_TIMEOUT_SEC = 20
+MAX_REFERENCE_BYTES = 20 * 1024 * 1024
+_MAX_REFERENCE_PIXELS = 40_000_000
+
+
+def source_page_links_photo(page_url: str, html: bytes, image_url: str) -> bool:
+    """Confirm the direct image URL is present in the public source page's markup."""
+    source = BeautifulSoup(html, "html.parser")
+    base = source.find("base", href=True)
+    try:
+        base_url = urljoin(page_url, base["href"]) if base else page_url
+    except ValueError:
+        base_url = page_url
+    target = urldefrag(image_url).url
+    for element in source.find_all(["img", "source", "a", "link", "meta"]):
+        urls = []
+        if element.name in {"img", "source"}:
+            urls.extend(element.get(attr, "") for attr in ("src", "data-src", "data-original", "data-lazy-src"))
+            for attr in ("srcset", "data-srcset"):
+                urls.extend(part.strip().split()[0] for part in element.get(attr, "").split(",") if part.strip())
+        elif element.name == "a" or element.get("rel") == ["image_src"]:
+            urls.append(element.get("href", ""))
+        elif element.get("property", element.get("name", "")) in {"og:image", "og:image:url", "og:image:secure_url", "twitter:image"}:
+            urls.append(element.get("content", ""))
+        for url in urls:
+            try:
+                linked = urldefrag(urljoin(base_url, url.strip())).url if url else None
+            except ValueError:
+                continue
+            if linked == target:
+                return True
+    return False
+
+
+def crop_reference_square(original: bytes) -> tuple[bytes, dict]:
+    """Decode the original and crop existing pixels after applying EXIF orientation."""
+    if not 0 < len(original) <= MAX_REFERENCE_BYTES:
+        raise ValueError("원본 사진이 비었거나 용량 제한을 초과했습니다.")
+    try:
+        with Image.open(BytesIO(original)) as source:
+            if source.width * source.height > _MAX_REFERENCE_PIXELS:
+                raise ValueError("원본 사진의 해상도가 너무 높습니다.")
+            if getattr(source, "n_frames", 1) != 1:
+                raise ValueError("움직이는 이미지는 실제 사진 후보로 사용할 수 없습니다.")
+            image = ImageOps.exif_transpose(source)
+            width, height = image.size
+            side = min(width, height)
+            left, top = (width - side) // 2, (height - side) // 2
+            cropped = image.crop((left, top, left + side, top + side)).convert("RGB")
+            output = BytesIO()
+            cropped.save(output, format="JPEG", quality=93, subsampling=0)
+    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+        raise ValueError("원본을 사진 파일로 열 수 없습니다.") from error
+    return output.getvalue(), {"source_sha256": sha256(original).hexdigest(),
+                               "source_dimensions": [width, height], "output_dimensions": [side, side]}
 
 
 def download_and_crop_square(url: str, dest_path: Path) -> bool:

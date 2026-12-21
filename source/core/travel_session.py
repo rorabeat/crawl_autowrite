@@ -190,7 +190,7 @@ class TravelService:
     @contextmanager
     def _client(self, cancel_event):
         from config import publish_profile
-        from NaverAutoWrite.login_session.session import SessionVerificationError, _chrome_endpoint_is_live, chrome_endpoint
+        from source.NaverAutoWrite.login_session.session import SessionVerificationError, _chrome_endpoint_is_live, chrome_endpoint
         from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
 
         try:
@@ -243,7 +243,7 @@ class TravelService:
     @staticmethod
     def _open_in_shared_chrome(cancel_event) -> bool:
         from config import publish_profile
-        from NaverAutoWrite.login_session.session import (
+        from source.NaverAutoWrite.login_session.session import (
             SessionVerificationError,
             _chrome_endpoint_is_live,
             chrome_endpoint,
@@ -311,7 +311,7 @@ def _clear_issue_marker(marker):
 @contextmanager
 def _chrome_client(profile, endpoint, cancel_event):
     import websocket
-    from NaverAutoWrite.login_session.session import _ProfileLock, _chrome_endpoint_is_live, _local_chrome_cdp, chrome_endpoint
+    from source.NaverAutoWrite.login_session.session import _ProfileLock, _chrome_endpoint_is_live, _local_chrome_cdp, chrome_endpoint
 
     chrome_errors = (OSError, ValueError, KeyError, websocket.WebSocketException)
     with closing(_ProfileLock(profile)):

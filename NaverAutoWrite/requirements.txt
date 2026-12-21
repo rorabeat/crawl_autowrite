@@ -1,4 +1,0 @@
-playwright
-websocket-client>=1.9,<2
-python-dotenv
-mistune

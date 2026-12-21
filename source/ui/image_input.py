@@ -7,13 +7,45 @@ PostResult/<날짜_제목>/images/ 복사는 Task 009 파이프라인 조립 단
 
 import logging
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSignalBlocker, QSize
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap
-from PySide6.QtWidgets import QListWidget, QListWidgetItem, QWidget
+from PySide6.QtWidgets import QComboBox, QListWidget, QListWidgetItem, QWidget
+
+import config
 
 logger = logging.getLogger(__name__)
 
 THUMBNAIL_SIZE = QSize(64, 64)
+
+
+def populate_image_prompt_combo(combo: QComboBox, current_name: str | None) -> None:
+    default_name = config.IMAGE_PROMPT_DEFAULT_NAME
+    with QSignalBlocker(combo):
+        combo.clear()
+        combo.addItem(f"기본값 ({default_name})", None)
+        for path in config.list_image_prompt_files():
+            if path.name != default_name:
+                combo.addItem(path.name, path.name)
+        if current_name and current_name != default_name:
+            index = combo.findData(current_name)
+            if index < 0:
+                combo.addItem(f"{current_name} (파일 없음)", current_name)
+                index = combo.count() - 1
+            combo.setCurrentIndex(index)
+
+
+class ImagePromptCombo(QComboBox):
+    def __init__(self, model_combo: QComboBox, selected_name: str | None) -> None:
+        super().__init__()
+        self.setToolTip("기본값과 실사 프리셋은 실제 사진을 찾아 가공합니다. 사용자 프롬프트는 기존 Codex 이미지 생성에 적용됩니다.")
+        populate_image_prompt_combo(self, selected_name)
+
+        def update_availability() -> None:
+            backend, _ = config.parse_ai_model(model_combo.currentData())
+            self.setEnabled(backend == "codex")
+
+        model_combo.currentIndexChanged.connect(update_availability)
+        update_availability()
 
 
 class ImageDropList(QListWidget):

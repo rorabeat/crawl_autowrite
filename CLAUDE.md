@@ -17,7 +17,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 3. `docs/ROADMAP.md` — PRD를 Phase/Task 단위로 매핑한 구현 계획. Task 상태는 `- 우선순위` / `✅ - 완료` 표기로 관리하며, `/docs:update-roadmap` 슬래시 커맨드로 갱신한다.
 4. `history.md` — 모든 사용자 프롬프트와 처리 결과 요약이 자동으로 append되는 로그. **`.claude/settings.json`의 `UserPromptSubmit`/`Stop` 훅이 자동으로 기록하므로, 수동으로 `history.md`에 쓸 필요가 없다.**
 
-> `NaverAutoWrite/CLAUDE.md`에도 유사한 문서 워크플로우 설명이 있으나, 그 파일은 `doc/`(단수) 경로와 "수동으로 history.md에 기록" 규칙을 명시하고 있어 실제 경로(`docs/`, 복수)와 실제 동작 방식(훅 자동 기록)에 맞지 않는 오래된 내용이다. 그 서브 프로젝트 폴더 안에서 작업할 때도 이 루트 CLAUDE.md의 내용을 우선 신뢰한다.
+> `source/NaverAutoWrite/CLAUDE.md`에도 유사한 문서 워크플로우 설명이 있으나, 그 파일은 `doc/`(단수) 경로와 "수동으로 history.md에 기록" 규칙을 명시하고 있어 실제 경로(`docs/`, 복수)와 실제 동작 방식(훅 자동 기록)에 맞지 않는 오래된 내용이다. 그 서브 프로젝트 폴더 안에서 작업할 때도 이 루트 CLAUDE.md의 내용을 우선 신뢰한다.
 
 ## 서브에이전트 (`.claude/agents/`)
 
@@ -41,13 +41,13 @@ python blogcontentsClawring.py --keyword <키워드> --count <1~100> --mode http
 - 페르소나/문체/글 구조/HTML 출력 규격을 정의하는 파일. **오케스트레이터는 이 파일의 내용을 자동으로 바꾸거나 재생성하지 않는다** — 조회/편집 UI로만 노출한다.
 - 이 파일이 정의하는 폴더 규칙: 작업 산출물은 `PostResult/<날짜_제목>/{images, blog, output}/` 구조를 따르며, `output/{제목}.md`와 `output/{제목}_naver.html` 두 가지를 생성한다.
 
-### C. 자동 발행 — `NaverAutoWrite/main.py`
+### C. 자동 발행 — `source/NaverAutoWrite/main.py`
 ```
 pip install -r requirements.txt
 playwright install
 python main.py --md <md파일경로> [--blog-id <id>] [--headless] [--session-file <path>]
 ```
-- `.env`(해당 폴더 기준): `NAVER_ID`, `NAVER_PW`, `NAVER_BLOG_ID`, `NAVER_CATEGORY`(선택)
+- 계정 식별 설정: `NAVER_ID`, `NAVER_BLOG_ID`, `NAVER_CATEGORY`(선택). 사용자가 직접 로그인하고 계정별 브라우저 프로필을 재사용한다.
 - md 규칙: 첫 번째 `# H1`을 제목으로 사용, 본문 내 `![대체텍스트](경로)`를 이미지로 인식(로컬 경로/원격 URL 모두 허용)
 - 이미지 존재 확인(`image_uploader.py`)은 **프로세스 CWD 기준 상대경로 해석**을 사용하며, 파일이 없어도 예외 없이 조용히 건너뛴다 — 오케스트레이터에서 md에 이미지 경로를 넣을 때는 절대경로를 쓰거나 발행 직전 절대경로로 치환해야 한다(`docs/PRD.md` 7절 치명적 리스크 C-1).
 - 세션은 `--session-file`(기본 `.naver_session/storage_state.json`)로 재사용되어 매 실행마다 재로그인하지 않는다. CAPTCHA/2FA 등 자동 처리 불가 인증이 감지되면 headed 브라우저에서 최대 5분간 수동 인증을 대기한다.
