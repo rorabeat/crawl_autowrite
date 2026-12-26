@@ -251,7 +251,6 @@ def test_link_readiness_retry_does_not_submit_twice(editor, monkeypatch, capsys,
     selectors = {}
     frame = MagicMock()
     frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
-    monkeypatch.setattr(editor, '_select_text_occurrence', lambda *_: True)
     confirm = frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
     confirm.click.side_effect = [PlaywrightTimeoutError('overlay intercepts pointer events'), None,
                                  None if result == 'inserted' else PlaywrightTimeoutError('click timeout')]
@@ -267,7 +266,7 @@ def test_link_readiness_retry_does_not_submit_twice(editor, monkeypatch, capsys,
         close_button.click.side_effect = PlaywrightTimeoutError('popup did not close')
         close_button.wait_for.side_effect = PlaywrightTimeoutError('popup stayed visible')
 
-    inserted = editor._apply_link(frame, 'link', 0, 'https://example.test/private', link_number=3)
+    inserted = editor._apply_link(frame, 'https://example.test/private', link_number=3)
 
     assert inserted == (not unconfirmed)
     assert [call.kwargs.get('trial', False) for call in confirm.click.call_args_list] == [True, True, False]
@@ -285,7 +284,7 @@ def test_body_inserts_first_card_per_source_and_preserves_other_sources(editor, 
     section = MagicMock()
     monkeypatch.setattr(editor, '_current_text_section', lambda _: section)
     insert = MagicMock(return_value=True)
-    monkeypatch.setattr(editor, '_apply_link', insert)
+    monkeypatch.setattr(editor, '_insert_titled_link', insert)
     parsed = SimpleNamespace(body_lines=[
         '[공식 안내](https://example.test/)',
         '[같은 주소](https://EXAMPLE.test:443)',
@@ -296,18 +295,18 @@ def test_body_inserts_first_card_per_source_and_preserves_other_sources(editor, 
 
     inserted = editor.input_body(MagicMock(), parsed, tmp_path)
 
-    assert inserted == ['https://www.okinawaobaksa.com/coupon/search/', 'https://example.test/?date=25',
-                        'https://example.test/']
-    assert [call.args[1:3] for call in insert.call_args_list] == [('바로가기', 2), ('바로가기', 1), ('바로가기', 0)]
-    assert [call.args[0] for call in section.type.call_args_list] == [
-        '공식 안내', '바로가기', '다른 일정', '바로가기', '오박사 쿠폰 모음', '바로가기']
+    assert inserted == ['https://example.test/', 'https://example.test/?date=25',
+                        'https://www.okinawaobaksa.com/coupon/search/']
+    assert [call.args[1] for call in insert.call_args_list] == ['공식 안내', '다른 일정', '오박사 쿠폰 모음']
+    section.type.assert_not_called()
+
 
 
 def test_pdf_excluded_before_typing_or_opening_links(editor, monkeypatch, tmp_path):
     section = MagicMock()
     monkeypatch.setattr(editor, '_current_text_section', lambda _: section)
     insert = MagicMock(return_value=True)
-    monkeypatch.setattr(editor, '_apply_link', insert)
+    monkeypatch.setattr(editor, '_insert_titled_link', insert)
     parsed = SimpleNamespace(body_lines=[
         '- [층별 안내 (PDF)](https://example.test/guide.PDF?lang=ko#page=2)',
         'https://example.test/map.pdf',
@@ -316,7 +315,7 @@ def test_pdf_excluded_before_typing_or_opening_links(editor, monkeypatch, tmp_pa
     ], images=[])
     frame = MagicMock()
     assert editor.input_body(frame, parsed, tmp_path) == ['https://example.test/coupon']
-    assert [c.args[0] for c in section.type.call_args_list] == ['일반 쿠폰', '바로가기']
+    section.type.assert_not_called()
     insert.assert_called_once()
     frame.owner.page.keyboard.press.assert_not_called()
 
@@ -338,33 +337,31 @@ def test_duplicate_citation_drops_only_the_link_in_prose(editor):
     assert "![사진](https://okinawaobaksa.com/example.jpg)" in result
 
 
-@pytest.mark.parametrize("case", ["source", "unheaded", "prose", "affiliate", "uncertain", "cleanup_failed"])
+@pytest.mark.parametrize("case", ["source", "unheaded", "prose", "affiliate", "uncertain"])
 def test_body_handles_link_failure_in_the_same_tab(editor, monkeypatch, tmp_path, case):
     frame = MagicMock()
     section = MagicMock()
     monkeypatch.setattr(editor, '_current_text_section', lambda _: section)
     insert = MagicMock(side_effect=[False if case == "uncertain" else None, True])
-    cleanup = MagicMock(return_value=case != "cleanup_failed")
-    monkeypatch.setattr(editor, '_apply_link', insert)
-    monkeypatch.setattr(editor, '_remove_failed_link', cleanup)
+    monkeypatch.setattr(editor, '_insert_titled_link', insert)
     url = 'https://naver.me/affiliate' if case == "affiliate" else 'https://bad.test/'
     failed = f'[실패 출처]({url})'
     parsed = SimpleNamespace(body_lines=[
-        '참고할 글' if case == "unheaded" else '출처', '[정상 출처](https://good.test/)',
+        '참고할 글' if case == "unheaded" else '출처',
         f'앞 문장 {failed} 뒤 문장' if case == "prose" else failed,
+        '[정상 출처](https://good.test/)',
     ], images=[])
     if case in {"affiliate", "uncertain"}:
-        with pytest.raises(editor.LinkInsertionError, match='2번'):
+        with pytest.raises(editor.LinkInsertionError, match='1번'):
             editor.input_body(frame, parsed, tmp_path)
-        assert [entry.args[3] for entry in insert.call_args_list] == [url]
-        cleanup.assert_not_called()
+        assert [entry.args[2] for entry in insert.call_args_list] == [url]
     else:
         assert editor.input_body(frame, parsed, tmp_path) == ['https://good.test/']
-        cleanup.assert_called_once_with(frame, 1, "실패 출처", link_number=2)
+        typed = [entry.args[0] for entry in section.type.call_args_list]
+        assert all(word not in typed for word in ['실패 출처', '바로가기'])
         if case == "prose":
-            typed = [entry.args[0] for entry in section.type.call_args_list]
-            assert all(word in typed for word in ['앞 문장 ', '실패 출처', ' 뒤 문장'])
-        assert [entry.args[3] for entry in insert.call_args_list] == [url, 'https://good.test/']
+            assert all(word in [text.strip() for text in typed] for word in ['앞 문장', '뒤 문장'])
+        assert [entry.args[2] for entry in insert.call_args_list] == [url, 'https://good.test/']
 
 
 @pytest.mark.parametrize('visible_control', [None, 'input', 'close'])
@@ -372,7 +369,6 @@ def test_explicit_link_preview_failure_does_not_submit_or_retry(editor, monkeypa
     selectors = {}
     frame = MagicMock()
     frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
-    monkeypatch.setattr(editor, '_select_text_occurrence', lambda *_: True)
     url = 'https://bad.test/'
     url_input = frame.locator(editor.LINK_URL_INPUT_SELECTOR)
     url_input.input_value.return_value = url
@@ -384,74 +380,222 @@ def test_explicit_link_preview_failure_does_not_submit_or_retry(editor, monkeypa
     confirm = frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
     confirm.is_visible.return_value = False
 
-    assert editor._apply_link(frame, '바로가기', 0, url) is (False if visible_control else None)
+    assert editor._apply_link(frame, url) is (False if visible_control else None)
     frame.locator(editor.LINK_SEARCH_BUTTON_SELECTOR).click.assert_called_once()
     close_button.click.assert_called_once()
     confirm.click.assert_not_called()
     assert ('링크 팝업 닫힘 확인' in capsys.readouterr().out) == (visible_control is None)
 
 
-@pytest.mark.parametrize("miss_drag", [False, True])
-def test_remove_failed_source_in_chromium(editor, capsys, monkeypatch, miss_drag):
-    if miss_drag:
-        monkeypatch.setattr(editor, "_drag_text_range", lambda *_: False)
+@pytest.mark.parametrize('case', ['normal', 'obscured_confirm', 'disabled_confirm', 'stuck_popup'])
+def test_link_popup_recovery_in_chromium(editor, monkeypatch, case):
+    from playwright.sync_api import sync_playwright
+
+    monkeypatch.setattr(editor, 'LINK_STYLE_TIMEOUT_MS', 250)
+    monkeypatch.setattr(editor, 'POPUP_CHECK_TIMEOUT_MS', 150)
+    with sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip('local Chromium unavailable')
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.set_content('''
+            <button data-group="documentToolbar" data-name="oglink">링크</button>
+            <div id="popup" hidden>
+                <input class="se-popup-oglink-input">
+                <button class="se-popup-oglink-button">검색</button>
+                <button class="se-popup-close-button">닫기</button>
+                <button class="se-popup-button-confirm" data-log="pog.ok" disabled>확인</button>
+                <div id="error" hidden>링크 정보를 불러오는 데 실패했습니다</div>
+                <div id="cover" style="position: fixed; z-index: 10" hidden></div>
+            </div>
+            <script>
+                const popup = document.querySelector('#popup');
+                const search = popup.querySelector('.se-popup-oglink-button');
+                const close = popup.querySelector('.se-popup-close-button');
+                const confirm = popup.querySelector('[data-log="pog.ok"]');
+                const error = popup.querySelector('#error');
+                const cover = popup.querySelector('#cover');
+                window.submissions = 0;
+                document.querySelector('[data-name="oglink"]').onclick = () => {
+                    popup.hidden = false;
+                    confirm.disabled = true;
+                    error.hidden = true;
+                    cover.hidden = true;
+                };
+                search.onclick = () => {
+                    const failed = ['disabled_confirm', 'stuck_popup'].includes(window.testCase);
+                    const blocked = failed ? close : confirm;
+                    confirm.disabled = failed;
+                    error.hidden = !failed;
+                    if (window.testCase !== 'normal') {
+                        const rect = blocked.getBoundingClientRect();
+                        Object.assign(cover.style, {left: rect.x + 'px', top: rect.y + 'px',
+                                                   width: rect.width + 'px', height: rect.height + 'px'});
+                        cover.hidden = false;
+                    }
+                };
+                close.onclick = () => {
+                    if (window.testCase !== 'stuck_popup') popup.hidden = true;
+                };
+                confirm.onclick = () => {
+                    window.submissions += 1;
+                    popup.hidden = true;
+                    const card = document.createElement('div');
+                    card.className = 'se-component se-oglink';
+                    card.textContent = popup.querySelector('input').value;
+                    document.body.append(card);
+                };
+            </script>
+        ''')
+        page.evaluate('value => window.testCase = value', case)
+        url = 'https://example.test/first'
+        expected = {'normal': True, 'obscured_confirm': True, 'disabled_confirm': None, 'stuck_popup': False}
+        assert editor._apply_link(page, url) is expected[case]
+        assert page.locator('#popup').is_visible() is (case == 'stuck_popup')
+        assert page.evaluate('window.submissions') == (1 if expected[case] else 0)
+        if case == 'disabled_confirm':
+            page.evaluate('window.testCase = "normal"')
+            next_url = 'https://example.test/next'
+            assert editor._apply_link(page, next_url) is True
+            assert page.locator(editor.LINK_CARD_SELECTOR).all_text_contents() == [next_url]
+        browser.close()
+
+
+@pytest.fixture
+def card_first_page():
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
         if not Path(pw.chromium.executable_path).exists():
             pytest.skip('local Chromium unavailable')
         browser = pw.chromium.launch()
-        page = browser.new_page()
-        page.set_content('<iframe width="700" height="360"></iframe>')
-        page.frames[1].set_content("""
-            <div class="se-section-text" contenteditable="true">
-                <p class="se-text-paragraph">본문 바로가기 안내</p>
-                <p class="se-text-paragraph">같은 출처 이름</p>
-                <p class="se-text-paragraph">바로가기</p>
-                <p class="se-text-paragraph"><b>같은 출처</b> 이름</p>
-                <p class="se-text-paragraph">바로가기</p>
-                <p class="se-text-paragraph">남은 출처</p>
-                <p class="se-text-paragraph">바로가기</p>
-            </div>
-            <div class="se-component se-oglink"><a href="/kept">기존 카드</a></div>
-            <script>
-                window.deletionCount = 0;
-                document.addEventListener('keydown', event => {
-                    if (event.key !== 'Backspace') return;
-                    window.deletionCount++;
-                    if (window.blockDeletion) event.preventDefault();
-                });
-            </script>
-        """)
-        frame = page.frame_locator('iframe')
-        body = frame.locator('body')
-        assert not editor._remove_failed_link(frame, 2, '다른 출처', link_number=2)
-        assert body.evaluate('() => deletionCount') == 0
-        assert '단계=삭제 대상 식별' in capsys.readouterr().out
-
-        assert editor._remove_failed_link(frame, 2, '같은 출처 이름', link_number=2)
-        assert [text for text in frame.locator('.se-text-paragraph').all_text_contents() if text.strip()] == [
-            '본문 바로가기 안내', '같은 출처 이름', '바로가기', '남은 출처', '바로가기',
-        ]
-        assert frame.locator(editor.LINK_CARD_SELECTOR).count() == 1
-        assert body.evaluate('() => deletionCount') == 1
-
-        body.evaluate('() => { window.blockDeletion = true; }')
-        assert not editor._remove_failed_link(frame, 2, '남은 출처', link_number=3)
-        assert '단계=삭제 결과 확인' in capsys.readouterr().out
-        assert body.evaluate('() => deletionCount') == 2
+        yield browser.new_page()
         browser.close()
+
+
+@pytest.mark.parametrize('case', ['first', 'inline', 'consecutive', 'same_label', 'wrong_url'])
+def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_page, case):
+    monkeypatch.setattr(editor, 'LINK_STYLE_TIMEOUT_MS', 400)
+    monkeypatch.setattr(editor, 'EDITOR_CONTROL_TIMEOUT_MS', 1000)
+    good = 'https://good.test/'
+    next_url = 'https://next.test/'
+    bad = 'https://bad.test/'
+    draft, expected = {
+        'first': ([f'[First]({good})', 'After'], ['First', 'After']),
+        'inline': ([f'Left [Omit]({bad}) Right', f'[Keep]({good})'], ['Left', 'Right', 'Keep']),
+        'consecutive': ([f'[Keep]({good})', f'[Omit one]({bad})', f'[Omit two]({bad}2)',
+                         f'[Next]({next_url})', 'After'], ['Keep', 'Next', 'After']),
+        'same_label': (['Same', f'[Same]({good})', f'[Same]({next_url})'], ['Same', 'Same', 'Same']),
+        'wrong_url': ([f'[Do not type]({good})', 'After'], []),
+    }[case]
+    page = card_first_page
+    page.set_content('<iframe width="750" height="500"></iframe>')
+    doc = page.frames[1]
+    doc.set_content('''
+        <style>p { min-height: 22px; margin: 2px 0; }</style>
+        <button data-group="documentToolbar" data-name="oglink">Link</button>
+        <main></main>
+        <div id="popup" hidden>
+            <input class="se-popup-oglink-input">
+            <button class="se-popup-oglink-button">Search</button>
+            <button class="se-popup-close-button">Close</button>
+            <button class="se-popup-button-confirm" data-log="pog.ok" disabled>Confirm</button>
+            <div id="error" hidden>링크 정보를 불러오는 데 실패했습니다</div>
+        </div>
+        <script>
+            const main = document.querySelector('main');
+            const popup = document.querySelector('#popup');
+            const input = popup.querySelector('input');
+            const error = popup.querySelector('#error');
+            const confirm = popup.querySelector('[data-log="pog.ok"]');
+            window.beforeConfirm = [];
+            function paragraph(section) {
+                const p = document.createElement('p');
+                p.className = 'se-text-paragraph';
+                p.append(document.createElement('br'));
+                section.append(p);
+                return p;
+            }
+            function textComponent(before = null) {
+                const component = document.createElement('div');
+                component.className = 'se-component se-text';
+                const section = document.createElement('section');
+                section.className = 'se-section-text';
+                section.contentEditable = 'true';
+                paragraph(section);
+                section.onkeydown = event => {
+                    if (event.key !== 'Enter') return;
+                    event.preventDefault();
+                    focusParagraph(paragraph(section));
+                };
+                component.append(section);
+                main.insertBefore(component, before);
+                return section;
+            }
+            function focusParagraph(p) {
+                p.parentElement.focus();
+                document.getSelection().collapse(p, 0);
+            }
+            textComponent();
+            document.querySelector('[data-name="oglink"]').onclick = () => {
+                confirm.disabled = true;
+                error.hidden = true;
+                popup.hidden = false;
+            };
+            popup.querySelector('.se-popup-oglink-button').onclick = () => {
+                confirm.disabled = input.value.startsWith('https://bad.test/');
+                error.hidden = !confirm.disabled;
+            };
+            popup.querySelector('.se-popup-close-button').onclick = () => { popup.hidden = true; };
+            confirm.onclick = () => {
+                window.beforeConfirm.push(main.innerText);
+                const component = main.lastElementChild;
+                component.querySelector('p:last-child').remove();
+                if (!component.querySelector('p')) component.remove();
+                const card = document.createElement('div');
+                card.className = 'se-component se-oglink';
+                const anchor = document.createElement('a');
+                anchor.href = window.wrongUrl ? 'https://wrong.test/' : input.value;
+                anchor.textContent = 'Preview';
+                const edge = document.createElement('button');
+                edge.className = 'se-component-edge-button-top';
+                edge.textContent = 'Add above';
+                edge.onclick = () => focusParagraph(textComponent(card).firstElementChild);
+                card.append(anchor, edge);
+                main.append(card);
+                focusParagraph(textComponent().firstElementChild);
+                popup.hidden = true;
+            };
+        </script>
+    ''')
+    doc.evaluate('value => window.wrongUrl = value', case == 'wrong_url')
+    frame = page.frame_locator('iframe')
+    parsed = SimpleNamespace(body_lines=draft, images=[])
+    if case == 'wrong_url':
+        with pytest.raises(editor.LinkInsertionError, match='1번'):
+            editor.input_body(frame, parsed, tmp_path)
+    else:
+        urls = [good, next_url] if case in ('consecutive', 'same_label') else [good]
+        assert editor.input_body(frame, parsed, tmp_path) == urls
+        editor.verify_link_cards(frame, urls, draft=True)
+    paragraphs = [line.strip() for line in doc.locator('p').all_text_contents() if line.strip()]
+    assert paragraphs == expected
+    before_confirm = doc.evaluate('window.beforeConfirm')
+    assert all('바로가기' not in text and 'Omit' not in text for text in before_confirm)
+    if case == 'first':
+        assert 'First' not in before_confirm[0]
+    if case == 'consecutive':
+        assert 'Keep' not in before_confirm[0] and 'Next' not in before_confirm[1]
 
 
 def test_link_refuses_popup_address_changed_after_lookup(editor, monkeypatch):
     selectors = {}
     frame = MagicMock()
     frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
-    monkeypatch.setattr(editor, '_select_text_occurrence', lambda *_: True)
     url = 'https://example.test/'
     frame.locator(editor.LINK_URL_INPUT_SELECTOR).input_value.side_effect = [url, 'https://unrelated.test/']
 
-    assert editor._apply_link(frame, '공식 안내', 0, url) is None
+    assert editor._apply_link(frame, url) is None
 
     confirm = frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
     assert all(call.kwargs.get('trial') for call in confirm.click.call_args_list)
@@ -461,13 +605,12 @@ def test_link_can_be_removed_after_pre_submit_timeout_when_close_is_verified(edi
     selectors = {}
     frame = MagicMock()
     frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
-    monkeypatch.setattr(editor, '_select_text_occurrence', lambda *_: True)
     url_input = frame.locator(editor.LINK_URL_INPUT_SELECTOR)
     url_input.fill.side_effect = PlaywrightTimeoutError('URL field did not accept input')
     close_button = frame.locator(editor.LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible')
     close_button.click.side_effect = PlaywrightTimeoutError('click response delayed')
 
-    assert editor._apply_link(frame, '바로가기', 0, 'https://example.test/') is None
+    assert editor._apply_link(frame, 'https://example.test/') is None
     close_button.click.assert_called_once()
     close_button.wait_for.assert_called_once_with(state='hidden', timeout=editor.POPUP_CHECK_TIMEOUT_MS)
     frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled').click.assert_not_called()
@@ -502,9 +645,9 @@ def test_draft_card_error_identifies_only_unmatched_sources(editor, capsys):
     with pytest.raises(editor.EditorError, match='예상=2개, 실제=2개'):
         editor.verify_link_cards(frame, urls, draft=True)
     log = capsys.readouterr().out
-    assert '미확인 출처=2번(example.test' in log
+    assert '미확인 출처=1번(example.test' in log
     assert '예상 외 카드=2번(example.test' in log
-    assert not any(value in log for value in ('PRIVATE', 'SECRET', 'OTHER', '1번'))
+    assert not any(value in log for value in ('PRIVATE', 'SECRET', 'OTHER', '미확인 출처=2번'))
     frame.locator.return_value.evaluate_all.return_value = [[u] for u in urls]
     editor.verify_link_cards(frame, urls, draft=True)
     assert not capsys.readouterr().out

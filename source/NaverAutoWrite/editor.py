@@ -98,9 +98,14 @@ _AFFILIATE_DOMAINS = {"naver.me", "link.coupang.com", "naver.link"}
 LINK_BUTTON_SELECTOR = '[data-group="documentToolbar"][data-name="oglink"]'
 LINK_URL_INPUT_SELECTOR = "input.se-popup-oglink-input"
 LINK_SEARCH_BUTTON_SELECTOR = "button.se-popup-oglink-button"
-LINK_CONFIRM_BUTTON_SELECTOR = "button.se-popup-button-confirm"
+LINK_CONFIRM_BUTTON_SELECTOR = 'button.se-popup-button-confirm[data-log="pog.ok"]'
 LINK_POPUP_CLOSE_BUTTON_SELECTOR = "button.se-popup-close-button"
 LINK_CARD_SELECTOR = ".se-component.se-oglink"
+LINK_CARD_ADD_ABOVE_SELECTOR = "button.se-component-edge-button-top"
+LINK_PARAGRAPH_SELECTOR = ".se-section-text .se-text-paragraph:visible"
+_LINK_PARAGRAPH_HAS_TEXT_JS = r"""p => [...p.childNodes]
+    .filter(node => !node.matches?.('.se-placeholder'))
+    .some(node => node.textContent.replace(/[\u200b\ufeff]/g, '').trim())"""
 
 # 본문의 `**문구**` 마커는 제거하고 처음 다섯 곳에만 굵기와 글자색을 적용한다.
 HIGHLIGHT_MARKER_PATTERN = re.compile(r"\*\*(.+?)\*\*")
@@ -830,7 +835,7 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
     폴더, main.py가 --md 인자에서 계산해 넘겨줌) 기준으로 해석해야 한다 — 그래야
     main.py를 어느 디렉터리에서 실행하든 항상 올바른 파일을 찾는다.
 
-    일반 본문의 강조는 입력 시 처리하고 링크 카드만 입력 후 역순으로 적용한다.
+    링크 카드는 본문 순서대로 넣고 위치와 주소가 확인된 카드 위에 제목을 입력한다.
 
     소제목(인용구)은 이 방식을 쓸 수 없다 — 실측 확인 결과 네이버 에디터의
     "인용구"는 글자크기/굵게처럼 이미 입력된 문단에 커서만 두고 적용하는 문단
@@ -855,12 +860,11 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
     if image_failures is None:
         image_failures = {}
 
-    # running_text는 DOM 검색과 같은 순서로 일반 본문 문단만 기록한다.
-    link_requests: list[tuple[int, str, str, bool]] = []
     seen_link_urls = set()
+    inserted_urls: list[str] = []
+    omitted_links = 0
     emphasized: set[str] = set()
     verified = 0
-    running_text = ""
 
     body_lines = deduplicate_source_links("\n".join(parsed.body_lines)).splitlines()
     affiliate_draft = any(_AFFILIATE_DISCLOSURE.search(line) for line in body_lines)
@@ -901,7 +905,6 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
                     section = _current_text_section(frame)
                     section.type(heading_text, delay=TYPE_DELAY_MS)
                     section.press("Enter")
-                running_text += heading_text + '\n'
                 continue
             frame.owner.page.wait_for_timeout(HEADING_FORMAT_APPLY_DELAY_MS)
             with _body_step(f'블록 {block_number} 소제목 입력'):
@@ -910,10 +913,7 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
                 _exit_quotation_block(frame)
                 frame.owner.page.wait_for_timeout(HEADING_SAFETY_DELAY_MS)
         else:
-            # 링크가 있으면 이 줄은 여러 문단(링크 앞 문장/링크 카드/링크 뒤 문장)으로
-            # 쪼개진다 — 링크가 없으면 세그먼트 1개(전체 줄)뿐이라 기존과 동일하게
-            # 동작한다. 세그먼트마다 Enter를 직접 눌러 문단을 나누므로, 루프 끝의
-            # 공통 Enter는 건너뛴다(continue).
+            # 일반 문구는 줄을 나누고 링크 카드는 현재 빈 문단에 삽입한다.
             # 링크 전체를 감싼 마커는 URL 분리 전에 제거한다.
             line = HIGHLIGHT_MARKER_PATTERN.sub(
                 lambda m: m[1] if _LINE_LINK_PATTERN.search(m[1]) or stripped.startswith(("#", "![")) else m[0],
@@ -927,50 +927,30 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
                     if content.strip() == "":
                         continue
                     with _body_step(f'블록 {block_number} 문단 입력'):
-                        clean_text, successes = _type_emphasis_runs(frame, content, emphasized)
+                        _, successes = _type_emphasis_runs(frame, content, emphasized)
                         verified += successes
-                        running_text += clean_text
+                    with _body_step(f'블록 {block_number} 문단 줄바꿈'):
+                        _current_text_section(frame).press("Enter")
                 else:
                     _, anchor, url = segment
                     url_key = source_link_key(url)
-                    link_text = anchor
-                    with _body_step(f'블록 {block_number} 링크 문구 입력'):
-                        _current_text_section(frame).type(anchor, delay=TYPE_DELAY_MS)
-                        # OG insertion replaces its paragraph. Keep the source title above it.
-                        if url_key not in seen_link_urls:
-                            _current_text_section(frame).press("Enter")
-                            running_text += anchor + "\n"
-                            anchor = "바로가기"
-                            _current_text_section(frame).type(anchor, delay=TYPE_DELAY_MS)
-                    if url_key not in seen_link_urls:
-                        required = (affiliate_draft or _link_url_key(url).partition("://")[2].partition("/")[0] in _AFFILIATE_DOMAINS
-                                    or "제휴 링크" in segment[1])
-                        occurrence = _count_prior_occurrences(running_text, anchor, len(running_text))
-                        link_requests.append((occurrence, url, link_text, required))
-                        seen_link_urls.add(url_key)
-                    running_text += anchor
-                with _body_step(f'블록 {block_number} 문단 줄바꿈'):
-                    _current_text_section(frame).press("Enter")
-                running_text += "\n"
+                    if url_key in seen_link_urls:
+                        continue
+                    seen_link_urls.add(url_key)
+                    required = (affiliate_draft or _link_url_key(url).partition("://")[2].partition("/")[0] in _AFFILIATE_DOMAINS
+                                or "제휴 링크" in anchor)
+                    link_number = len(seen_link_urls)
+                    result = _insert_titled_link(frame, anchor, url, link_number=link_number)
+                    if result is True:
+                        inserted_urls.append(url)
+                    elif result is False or required:
+                        raise LinkInsertionError(link_number, required=required)
+                    else:
+                        omitted_links += 1
 
     print(f"진단: 핵심어 강조 검증 {verified}/{len(emphasized)}건", flush=True)
-    # 링크 카드 변환은 뒤부터 진행해 앞에 남은 링크 문구의 순번을 보존한다.
-    inserted_urls = []
-    removed_links = 0
-    for link_number in range(len(link_requests), 0, -1):
-        occurrence, url, link_text, required = link_requests[link_number - 1]
-        result = _apply_link(frame, "바로가기", occurrence, url, link_number=link_number)
-        if result is True:
-            inserted_urls.append(url)
-            continue
-        if result is False or required:
-            raise LinkInsertionError(link_number, required=required)
-        if not _remove_failed_link(frame, occurrence, link_text, link_number=link_number):
-            print(f"경고: 링크 {link_number}번 문구가 남아 있을 수 있습니다. 작성을 계속합니다.", flush=True)
-            continue
-        removed_links += 1
-    if removed_links:
-        print(f"진단: 실패한 링크와 문구 제외 - {removed_links}건", flush=True)
+    if omitted_links:
+        print(f"진단: 실패한 링크와 문구 제외 - {omitted_links}건", flush=True)
     return inserted_urls
 
 
@@ -1031,161 +1011,11 @@ def _split_line_by_links(line: str) -> list[tuple[str, str] | tuple[str, str, st
     return segments
 
 
-def _count_prior_occurrences(text: str, phrase: str, start: int) -> int:
-    # 검색 범위에 대상 시작 이후의 일부를 포함해 겹쳐 시작하는 일치도 센다.
-    preceding = text[:start + len(phrase) - 1]
-    return sum(1 for _ in re.finditer(rf"(?={re.escape(phrase)})", preceding))
-
-
 def _find_text_occurrence(frame: Any, phrase: str, occurrence_index: int, *, scroll: bool = False) -> dict | None:
     return frame.locator("body").evaluate(
         f"(el, args) => ({_FIND_TEXT_OCCURRENCE_JS})(...args)",
         [phrase, occurrence_index, scroll],
     )
-
-
-def _select_text_occurrence(frame: Any, phrase: str, occurrence_index: int) -> bool:
-    """.se-section-text 안에서 phrase의 occurrence_index번째(0-based) 등장 위치를
-    실제 마우스 드래그로 선택한다. 성공하면 True, 대상을 못 찾으면 False.
-
-    링크 카드 전용이다.
-    """
-    rect = _find_text_occurrence(frame, phrase, occurrence_index, scroll=True)
-    if rect is None:
-        return False
-    return _drag_text_range(frame, rect)
-
-
-def _drag_text_range(frame: Any, rect: dict) -> bool:
-    iframe = frame.owner
-    page = iframe.page
-    mainframe_box = iframe.bounding_box()
-    if mainframe_box is None:
-        return False
-
-    # Range 좌표의 원점은 iframe 테두리 안쪽이다.
-    border_x, border_y = iframe.evaluate("iframe => [iframe.clientLeft, iframe.clientTop]")
-    origin_x = mainframe_box["x"] + border_x
-    origin_y = mainframe_box["y"] + border_y
-    start_x = origin_x + rect["startX"]
-    start_y = origin_y + rect["startY"]
-    end_x = origin_x + rect["endX"]
-    end_y = origin_y + rect["endY"]
-    page.mouse.move(start_x, start_y)
-    page.mouse.down()
-    page.mouse.move(end_x, end_y, steps=6)
-    page.mouse.up()
-    return True
-
-
-_LINK_CLEANUP_PARAGRAPHS_JS = r"""
-    const normalize = text => text.replaceAll('\u00a0', ' ').replace(/[\u200b\ufeff]/g, '');
-    const paragraphs = Array.from(document.querySelectorAll('.se-section-text .se-text-paragraph'))
-        .filter(paragraph => paragraph.getClientRects().length > 0);
-    const texts = paragraphs.map(paragraph => normalize(paragraph.textContent));
-"""
-
-_LINK_CLEANUP_TARGET_JS = "(body, [occurrence, linkText, verifySelection]) => {" + _LINK_CLEANUP_PARAGRAPHS_JS + r"""
-    const label = '바로가기';
-    let count = 0;
-    const end = texts.findIndex(text => {
-        for (let start = text.indexOf(label); start !== -1; start = text.indexOf(label, start + 1)) {
-            if (count++ === occurrence) return true;
-        }
-        return false;
-    });
-    if (end < 1 || texts[end] !== label) return null;
-    const start = end - 1;
-    const first = paragraphs[start];
-    const last = paragraphs[end];
-    if (texts[start] !== normalize(linkText) || first.nextElementSibling !== last) return null;
-
-    const expected = texts.filter((text, index) => (index < start || index > end) && text.trim());
-    const range = document.createRange();
-    range.setStart(first, 0);
-    range.setEnd(last, last.childNodes.length);
-    if (verifySelection === 'select' && first.isContentEditable && last.isContentEditable) {
-        let host = first;
-        while (host.parentElement?.isContentEditable) host = host.parentElement;
-        if (!host.contains(last)) return null;
-        host.focus();
-        document.getSelection().removeAllRanges();
-        document.getSelection().addRange(range);
-    }
-    if (verifySelection) {
-        const selection = document.getSelection();
-        if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
-        const selected = selection.getRangeAt(0);
-        if (!first.contains(selected.startContainer) || !last.contains(selected.endContainer)) return null;
-        const prefix = range.cloneRange();
-        prefix.setEnd(selected.startContainer, selected.startOffset);
-        const suffix = range.cloneRange();
-        suffix.setStart(selected.endContainer, selected.endOffset);
-        if (normalize(prefix.toString()) || normalize(suffix.toString())) return null;
-
-        // SmartEditor may route keyboard input through its shared input iframe.
-        const active = document.activeElement;
-        const editorFocused = active?.isContentEditable && active.contains(first) && active.contains(last);
-        const bufferFocused = active?.tagName === 'IFRAME' && /^input_buffer[0-9]+$/.test(active.id)
-            && active.contentDocument?.activeElement?.isContentEditable;
-        return editorFocused || bufferFocused ? expected : null;
-    }
-
-    first.scrollIntoView({behavior: 'instant', block: 'center', inline: 'nearest'});
-    const textRects = paragraph => {
-        const textRange = document.createRange();
-        textRange.selectNodeContents(paragraph);
-        return Array.from(textRange.getClientRects()).filter(rect => rect.width > 0);
-    };
-    const from = textRects(first)[0];
-    const to = textRects(last).at(-1);
-    return from && to ? {
-        expected, startX: from.left, startY: from.top + from.height / 2,
-        endX: to.right, endY: to.top + to.height / 2
-    } : null;
-}"""
-
-
-def _remove_failed_link(frame: Any, occurrence: int, link_text: str, *, link_number: int) -> bool:
-    """Verify the link text and shortcut before sending a single native deletion."""
-    stage = '삭제 대상 식별'
-    body = frame.locator("body")
-    try:
-        target = body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, False])
-        if target is None:
-            raise EditorError('링크 문구와 바로가기의 위치를 확인하지 못했습니다.')
-        stage = '문단 선택 확인'
-        if (not _drag_text_range(frame, target)
-                or body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, True]) != target["expected"]):
-            # 문단 경계에서 드래그가 빗나가면 글자 안쪽에서 다시 선택한다.
-            retry = body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, False])
-            if not retry or retry["expected"] != target["expected"]:
-                raise EditorError('삭제 대상이 변경되었습니다.')
-            retry["startX"] += 2
-            retry["endX"] -= 2
-            _drag_text_range(frame, retry)
-            if (body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, True]) != target["expected"]
-                    and body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, "select"]) != target["expected"]):
-                raise EditorError('삭제할 문단 전체가 선택됐는지 확인하지 못했습니다.')
-        stage = '삭제 키 입력'
-        page = frame.owner.page
-        page.keyboard.press("Backspace")
-        stage = '삭제 결과 확인'
-        deadline = monotonic() + 0.5
-        while True:
-            actual = body.evaluate("() => {" + _LINK_CLEANUP_PARAGRAPHS_JS
-                                   + "return texts.filter(text => text.trim());}")
-            if actual == target["expected"]:
-                break
-            if monotonic() >= deadline:
-                raise EditorError('삭제 후 나머지 문단의 내용을 확인하지 못했습니다.')
-            page.wait_for_timeout(50)
-    except (EditorError, PlaywrightError) as exc:
-        print(f'진단: 링크 문단 정리 실패 - 번호={link_number}, 단계={stage}, '
-              f'{_editor_error_detail(exc)}', flush=True)
-        return False
-    print(f'진단: 링크 문단 정리 완료 - 번호={link_number}', flush=True)
-    return True
 
 
 def _pink_font_swatch(swatches: Any) -> tuple[str, str]:
@@ -1437,9 +1267,7 @@ def _card_reference(number: int, key: str) -> str:
     return f'{number}번({host}, 식별값={sha256(key.encode()).hexdigest()[:10]})'
 
 
-def verify_link_cards(frame: Any, inserted_urls: list[str], *, draft: bool = False) -> None:
-    action = '임시저장' if draft else '발행'
-    destinations = frame.locator(LINK_CARD_SELECTOR).evaluate_all('''cards => cards.map(card => {
+_LINK_CARD_DESTINATIONS_JS = '''cards => cards.map(card => {
         const isWebUrl = url => typeof url === 'string'
             && (url.startsWith('https://') || url.startsWith('http://'));
         const anchors = Array.from(card.querySelectorAll('a[href]'))
@@ -1472,10 +1300,14 @@ def verify_link_cards(frame: Any, inserted_urls: list[str], *, draft: bool = Fal
             }
         }
         return links;
-    })''')
-    # input_body는 뒤에서부터 삽입한다. 본문 순서로 번호를 붙이되 순서 변경은 허용한다.
+    })'''
+
+
+def verify_link_cards(frame: Any, inserted_urls: list[str], *, draft: bool = False) -> None:
+    action = '임시저장' if draft else '발행'
+    destinations = frame.locator(LINK_CARD_SELECTOR).evaluate_all(_LINK_CARD_DESTINATIONS_JS)
     remaining: dict[str, list[int]] = {}
-    for number, url in enumerate(reversed(inserted_urls), start=1):
+    for number, url in enumerate(inserted_urls, start=1):
         remaining.setdefault(_link_url_key(url), []).append(number)
     differences = []
     for number, links in enumerate(destinations, start=1):
@@ -1498,42 +1330,114 @@ def verify_link_cards(frame: Any, inserted_urls: list[str], *, draft: bool = Fal
     raise EditorError(f'링크 카드의 주소 또는 개수가 예상과 달라 {action}을 중단했습니다. {summary} 작성 탭을 확인하세요.')
 
 
-def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *, link_number: int = 1) -> bool | None:
-    """제목 다음 문단의 임시 문구를 등장 순번으로 찾아 미리보기 카드로 바꾼다.
+def _insert_titled_link(frame: Any, title: str, url: str, *, link_number: int) -> bool | None:
+    """Use the editor's card edge button to add a title after checking the card."""
+    timeout = EDITOR_CONTROL_TIMEOUT_MS
+    cards = frame.locator(LINK_CARD_SELECTOR)
+    tail = frame.locator(LINK_PARAGRAPH_SELECTOR).last
+    stage = '카드 삽입 위치 선택'
+    try:
+        if tail.evaluate(_LINK_PARAGRAPH_HAS_TEXT_JS, timeout=timeout):
+            raise EditorError('링크 카드를 넣을 마지막 문단이 비어 있지 않습니다.')
+        tail.click(timeout=timeout)
+        previous_count = cards.count()
+        result = _apply_link(frame, url, link_number=link_number)
+        if result is not True:
+            if result is None:
+                tail.click(timeout=timeout)
+            return result
 
-    input_body가 본문 전체 타이핑을 다 끝낸 뒤에만 이 함수를 호출한다(이유는
-    input_body의 docstring 참조 — 서식 적용 직후 "다음 입력 서식"이 뒤에 오는
-    텍스트에 번지는 문제를 피하기 위함). 실측 DOM 기준 흐름: 링크 버튼(oglink) 클릭
-    -> 팝업의 URL 입력창에 url 입력 -> 돋보기(검색) 버튼 클릭해 OG 미리보기 로드 ->
-    확인 버튼(미리보기가 로드돼야 활성화) 클릭.
+        stage = '새 카드 주소와 위치 확인'
+        card = cards.last
+        if cards.count() != previous_count + 1:
+            raise EditorError('추가된 링크 카드가 한 개인지 확인하지 못했습니다.')
+        destinations, = card.evaluate(f'card => ({_LINK_CARD_DESTINATIONS_JS})([card])', timeout=timeout)
+        if {_link_url_key(destination) for destination in destinations} != {_link_url_key(url)}:
+            raise EditorError('추가된 링크 카드의 주소가 요청한 주소와 다릅니다.')
+        after = card.locator('xpath=following-sibling::*[1]').locator(LINK_PARAGRAPH_SELECTOR).first
+        after.wait_for(state='visible', timeout=timeout)
+        if (not after.evaluate('p => [...p.ownerDocument.querySelectorAll(".se-section-text .se-text-paragraph")].at(-1) === p')
+                or after.evaluate(_LINK_PARAGRAPH_HAS_TEXT_JS, timeout=timeout)):
+            raise EditorError('새 링크 카드가 현재 본문 끝에 있는지 확인하지 못했습니다.')
 
-    링크 버튼 클릭에 force=True를 쓴다.
-    (라이브 디버깅으로 확인: 드래그로 만든 네이티브 선택이 수백 ms 안에 저절로
-    collapse돼서, Playwright 기본 click()의 액션 전 대기 시간만으로도 팝업이 안 열리는
-    경우가 실측 확인됨). 링크 버튼은 문서 상단 고정 툴바에 있어 마우스 이동 거리가
-    더 길고 그만큼 collapse 위험도 커서 특히 중요하다.
+        stage = '카드 위 제목 입력'
+        _type_link_title(frame, card, title)
 
-    실패 시(예: url이 OG 메타데이터를 못 불러오는 경우 — 실측 확인, "링크 정보를
-    불러오는 데 실패했습니다" 토스트가 뜨고 확인 버튼이 계속 비활성 상태로 남음)
-    돋보기(검색)를 최대 LINK_SEARCH_RETRY_COUNT번까지 다시 눌러 재시도한다 —
-    응답 지연에만 다시 요청한다. 팝업이 닫혔고 카드 삽입을 요청한 적이 없으면
-    None을 반환한다. 결과를 확정할 수 없는 실패는 False를 반환한다.
-    """
+        stage = '카드 아래 본문 위치 복귀'
+        after.click(timeout=timeout)
+        return True
+    except (PlaywrightError, EditorError) as exc:
+        print(f'진단: 링크 카드 작성 실패 - 번호={link_number}, 단계={stage}, {_editor_error_detail(exc)}', flush=True)
+        return False
+
+
+def _type_link_title(frame: Any, card: Any, title: str) -> None:
+    timeout = EDITOR_CONTROL_TIMEOUT_MS
+    page = frame.owner.page
+    paragraphs = card.locator('xpath=preceding-sibling::*[1]').locator(LINK_PARAGRAPH_SELECTOR)
+    title_paragraph = paragraphs.last
+    blank_characters = " \t\r\n\xA0\u200b\ufeff"
+    previous_count = paragraphs.count()
+    if not previous_count:
+        add_above = card.locator(LINK_CARD_ADD_ABOVE_SELECTOR)
+        if not add_above.is_visible():
+            card.hover(timeout=timeout)
+        if add_above.is_visible():
+            add_above.click(timeout=timeout)
+        else:
+            add_above.evaluate('button => button.click()', timeout=timeout)
+    else:
+        previous_text = title_paragraph.inner_text(timeout=timeout)
+        if previous_text.strip(blank_characters):
+            # SmartEditor can ignore End. Click at the rendered end of the last text run.
+            end = title_paragraph.evaluate('''p => {
+                const range = p.ownerDocument.createRange();
+                range.selectNodeContents(p);
+                const last = [...range.getClientRects()].filter(rect => rect.width > 0).at(-1);
+                if (!last) return null;
+                const bounds = p.getBoundingClientRect();
+                return {x: Math.min(bounds.width - 1, last.right - bounds.left + 1),
+                        y: (last.top + last.bottom) / 2 - bounds.top};
+            }''', timeout=timeout)
+            if end is None:
+                raise EditorError('카드 위 본문 문단의 마지막 줄을 찾지 못했습니다.')
+            title_paragraph.click(position=end, timeout=timeout)
+            if not title_paragraph.evaluate('''p => {
+                const selection = p.ownerDocument.getSelection();
+                if (!selection?.isCollapsed || !p.contains(selection.anchorNode)) return false;
+                const suffix = selection.getRangeAt(0).cloneRange();
+                suffix.setEnd(p, p.childNodes.length);
+                return !suffix.toString().replace(/[\u200b\ufeff]/g, '').trim();
+            }''', timeout=timeout):
+                raise EditorError('이전 문단 끝의 입력 위치를 확인하지 못했습니다.')
+            page.keyboard.press('Enter')
+            if (paragraphs.count() != previous_count + 1
+                    or paragraphs.nth(previous_count - 1).inner_text(timeout=timeout) != previous_text):
+                raise EditorError('카드 위에 빈 제목 문단이 추가됐는지 확인하지 못했습니다.')
+        else:
+            title_paragraph.click(timeout=timeout)
+
+    if title_paragraph.inner_text(timeout=timeout).strip(blank_characters):
+        raise EditorError('카드 위 제목 문단이 비어 있지 않습니다.')
+    page.keyboard.insert_text(title)
+    if title_paragraph.inner_text(timeout=timeout).strip(blank_characters) != title.strip():
+        raise EditorError('카드 바로 위에 제목이 입력됐는지 확인하지 못했습니다.')
+
+
+def _apply_link(frame: Any, url: str, *, link_number: int = 1) -> bool | None:
+    """Insert the preview at the current caret and distinguish confirmed failure from uncertainty."""
     try:
         domain = urlparse(url).hostname or '확인 불가'
     except ValueError:
         domain = '확인 불가'
     started = monotonic()
     attempt = 0
-    stage = '링크 문구 선택'
+    stage = '링크 팝업 열기'
     url_input = frame.locator(LINK_URL_INPUT_SELECTOR)
     preview_error = frame.get_by_text(LINK_PREVIEW_ERROR_TEXT, exact=False).first
     preview_failed = False
     submission_started = False
     try:
-        if not _select_text_occurrence(frame, anchor_text, occurrence_index):
-            raise EditorError('선택할 링크 문구를 찾지 못했습니다.')
-        stage = '링크 팝업 열기'
         frame.locator(LINK_BUTTON_SELECTOR).click(timeout=LINK_STYLE_TIMEOUT_MS, force=True)
         stage = 'URL 입력'
         url_input.fill(url, timeout=LINK_STYLE_TIMEOUT_MS)
@@ -1552,6 +1456,8 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
                 confirm.wait_for(state='visible', timeout=LINK_STYLE_TIMEOUT_MS * 2)
                 break
             except PlaywrightTimeoutError as exc:
+                if stage in ('미리보기 요청', '미리보기 응답 대기') and confirm.is_visible():
+                    break
                 if stage == '미리보기 응답 대기' and (
                     preview_error.is_visible() or attempt == LINK_SEARCH_RETRY_COUNT
                 ):
@@ -1563,12 +1469,18 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
                       f'시도={attempt}/{LINK_SEARCH_RETRY_COUNT}, 경과={monotonic() - started:.2f}초, '
                       f'{_editor_error_detail(exc)}', flush=True)
         stage = '카드 삽입 확인 버튼 조작 가능 대기'
+        use_dom_click = False
         try:
             confirm.click(trial=True, timeout=LINK_STYLE_TIMEOUT_MS)
         except PlaywrightTimeoutError as exc:
             print(f'진단: 링크 확인 버튼 대기 재시도 - 번호={link_number}, 도메인={domain}, '
                   f'{_editor_error_detail(exc)}', flush=True)
-            confirm.click(trial=True, timeout=LINK_STYLE_TIMEOUT_MS)
+            try:
+                confirm.click(trial=True, timeout=LINK_STYLE_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                if not confirm.is_visible():
+                    raise
+                use_dom_click = True
         cards = frame.locator(LINK_CARD_SELECTOR)
         new_card = cards.nth(cards.count())
         stage = '카드 삽입 주소 확인'
@@ -1577,7 +1489,11 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
         stage = '카드 삽입 확인 버튼 클릭'
         submission_started = True
         try:
-            confirm.click(timeout=LINK_STYLE_TIMEOUT_MS)
+            if use_dom_click:
+                print(f'진단: 링크 확인 버튼 DOM 클릭 - 번호={link_number}', flush=True)
+                confirm.evaluate('button => button.click()', timeout=LINK_STYLE_TIMEOUT_MS)
+            else:
+                confirm.click(timeout=LINK_STYLE_TIMEOUT_MS)
         except PlaywrightTimeoutError:
             # The click may have reached the editor. Check its effect without submitting again.
             if not new_card.is_visible() or url_input.is_visible():
@@ -1608,6 +1524,23 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
                     # The click may have closed the popup before Playwright returned.
                     print(f'진단: 링크 팝업 닫기 조작 시간 초과 - 번호={link_number}, '
                           f'{_editor_error_detail(close_error)}', flush=True)
+                    if not submission_started and url_input.is_visible():
+                        # Find the close button in the same popup as this URL and its confirm button.
+                        close_clicked = url_input.evaluate('''(input, [confirmSelector, closeSelector]) => {
+                            for (let panel = input.parentElement; panel && panel !== input.ownerDocument.body;
+                                 panel = panel.parentElement) {
+                                if (!panel.querySelector(confirmSelector)) continue;
+                                const buttons = panel.querySelectorAll(closeSelector);
+                                if (buttons.length === 0) continue;
+                                if (buttons.length !== 1 || !buttons[0].getClientRects().length) return false;
+                                buttons[0].click();
+                                return true;
+                            }
+                            return false;
+                        }''', [LINK_CONFIRM_BUTTON_SELECTOR, LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':enabled'],
+                            timeout=POPUP_CHECK_TIMEOUT_MS)
+                        if close_clicked:
+                            print(f'진단: 링크 팝업 닫기 DOM 클릭 - 번호={link_number}', flush=True)
             url_input.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
             close_button.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
             print(f'진단: 링크 팝업 닫힘 확인 - 번호={link_number}', flush=True)

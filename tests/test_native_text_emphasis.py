@@ -44,10 +44,10 @@ def test_emphasis_targets_only_valid_runs(editor, monkeypatch, tmp_path):
         events.append((number, text))
         return True
     monkeypatch.setattr(editor, "_type_emphasis", highlight)
-    def insert_link(frame, text, index, url, **options):
-        events.append(("link", text, index))
+    def insert_link(frame, text, url, *, link_number):
+        events.append(("link", text, link_number))
         return True
-    monkeypatch.setattr(editor, "_apply_link", insert_link)
+    monkeypatch.setattr(editor, "_insert_titled_link", insert_link)
     parsed = SimpleNamespace(body_lines=[
         "**출처**", "**[가격](https://example.test)**", "가격은 **가격**과 같아요. **가격** 확인",
         "시간 **서비스시간** **기간** **예약** **위치** **추가**",
@@ -56,9 +56,9 @@ def test_emphasis_targets_only_valid_runs(editor, monkeypatch, tmp_path):
     editor.input_body(MagicMock(), parsed, tmp_path)
     assert [x for x in events if isinstance(x[0], int)] == [
         (1, "가격"), (2, "서비스시간"), (3, "기간"), (4, "예약"), (5, "위치")]
-    assert events[-1] == ("link", "바로가기", 0)
-    assert "".join(x[1] for x in events[:-1]) == (
-        "출처가격바로가기가격은 가격과 같아요. 가격 확인시간 서비스시간 기간 예약 위치 추가끝난 문장입니다.#해시 태그")
+    assert events[1] == ("link", "가격", 1)
+    assert "".join(x[1] for x in events) == (
+        "출처가격가격은 가격과 같아요. 가격 확인시간 서비스시간 기간 예약 위치 추가끝난 문장입니다.#해시 태그")
 
 
 def test_title_markers_keep_words(editor, tmp_path):

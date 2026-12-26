@@ -306,7 +306,7 @@ with sync_playwright() as p:
         <div id="popup" hidden>
           <input class="se-popup-oglink-input">
           <button class="se-popup-oglink-button">search</button>
-          <button class="se-popup-button-confirm" disabled>insert</button>
+          <button class="se-popup-button-confirm" data-log="pog.ok" disabled>insert</button>
           <button class="se-popup-close-button">close</button>
         </div>""")
     doc.evaluate("""() => {
@@ -325,29 +325,16 @@ with sync_playwright() as p:
         };
         popup.querySelector('.se-popup-close-button').onclick = () => popup.hidden = true;
     }""")
-    assert editor._apply_link(inner, 'PRIVATE_ANCHOR', 1, 'https://example.test/PRIVATE_PATH', link_number=2) is None
+    assert editor._apply_link(inner, 'https://example.test/PRIVATE_PATH', link_number=2) is None
     assert doc.evaluate('[window.searches, window.inserts]') == [2, 0]
     assert not doc.locator('#popup').is_visible()
     assert doc.locator('p').all_text_contents() == [
         'PRIVATE_ANCHOR 유지', '정상 출처', 'PRIVATE_ANCHOR', '다음 문단',
     ]
-    assert editor._apply_link(inner, '정상 출처', 0, 'https://good.test/')
+    assert editor._apply_link(inner, 'https://good.test/')
     assert doc.evaluate('[window.searches, window.inserts]') == [4, 1]
     assert not doc.locator('#popup').is_visible()
     editor.verify_link_cards(inner, ['https://good.test/'])
-
-    doc.locator('body').evaluate("""body => {
-        body.innerHTML = `<div class="se-section-text" contenteditable="true">
-            <p class="se-text-paragraph">같은 출처</p><p class="se-text-paragraph">바로가기</p>
-            <p class="se-text-paragraph">같은 출처</p><p class="se-text-paragraph">바로가기</p>
-            <p class="se-text-paragraph">다음 문단</p></div>`;
-    }""")
-    assert editor._remove_failed_link(inner, 1, '같은 출처', link_number=2)
-    assert [text for text in doc.locator('p').all_text_contents() if text.strip()] == [
-        '같은 출처', '바로가기', '다음 문단',
-    ]
-    assert not editor._remove_failed_link(inner, 0, '다음', link_number=1)
-    assert doc.get_by_text('다음 문단', exact=True).count() == 1
 
     editor.DEFAULT_TIMEOUT_MS = 1000
     for target, expected in [('document', True), ('parent.document', True), ('null', False)]:
