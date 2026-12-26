@@ -8,6 +8,7 @@ from source.core import pipeline
 
 
 def test_publish_restarts_without_port_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, '_save_diagnostic_log', MagicMock())
     monkeypatch.setattr(pipeline.config, 'PUBLISHER_DIR', tmp_path / 'source' / 'NaverAutoWrite')
     monkeypatch.setattr(pipeline.image_optimizer, 'prepare_publish_images', lambda *a: (a[0], None))
     run = MagicMock(return_value=0)
@@ -51,27 +52,28 @@ def test_publish_reports_skipped_image_as_warning(tmp_path, monkeypatch):
     assert log.call_args.kwargs['outcome'] == '경고'
 
 
-def test_publish_reports_one_omitted_link_after_retry(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("diagnostic", "warning"), [
+    ("실패한 링크와 문구 제외", "실패한 링크와 문구 제외 1건"),
+    ("본문 문구 유지, 링크 제외", "본문 문구 유지, 링크 제외 1건"),
+])
+def test_publish_reports_one_omitted_link(tmp_path, monkeypatch, diagnostic, warning):
     monkeypatch.setattr(pipeline.image_optimizer, 'prepare_publish_images', lambda *a: (a[0], None))
     log = MagicMock()
     monkeypatch.setattr(pipeline, '_save_diagnostic_log', log)
 
     def run(*args, on_output, **kwargs):
-        on_output('진단: 링크 미적용 또는 결과 불명 - 번호=7')
-        on_output('진단: 링크 재시도 - 번호=7, 새 탭에서 다시 작성 (1/1)')
-        on_output('진단: 링크 미적용 또는 결과 불명 - 번호=7')
-        on_output('진단: 링크 제외 후 새 탭에서 재작성 - 번호=7')
-        on_output('진단: 실패한 링크와 문구 제외 - 1건')
+        on_output('진단: 링크 미리보기 실패 - 번호=7')
+        on_output(f'진단: {diagnostic} - 1건')
         return 0
 
     monkeypatch.setattr(pipeline.subprocess_runner, 'run', run)
-    assert pipeline.run_publish(tmp_path / 'post.md', tmp_path) == ('success', '실패한 링크와 문구 제외 1건')
-    assert log.call_args.args[1] == '실패한 링크와 문구 제외 1건'
+    assert pipeline.run_publish(tmp_path / 'post.md', tmp_path) == ('success', warning)
+    assert log.call_args.args[1] == warning
     assert log.call_args.kwargs['outcome'] == '경고'
 
 
 @pytest.mark.parametrize('managed,recovered', [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize('authenticated,saved,input_failed', [(True, True, False), (True, False, False), (True, None, False), (False, False, False), (True, True, True), (True, True, 'native'), (True, True, 'both'), (True, True, 'image'), (True, True, 'stuck'), (True, True, 'link_recovered'), (True, True, 'link_omitted'), (True, False, 'link_omitted')])
+@pytest.mark.parametrize('authenticated,saved,input_failed', [(True, True, False), (True, False, False), (True, None, False), (False, False, False), (True, True, True), (True, True, 'native'), (True, True, 'both'), (True, True, 'image'), (True, True, 'stuck'), (True, True, 'link_blocked'), (True, True, 'link_omitted'), (True, False, 'link_omitted')])
 def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, saved, input_failed, managed, recovered):
     profile = tmp_path / 'chrome'; profile.mkdir()
     (profile / 'DevToolsActivePort').write_text('12345\n/devtools/browser/test\n')
@@ -101,7 +103,7 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
     editor = MagicMock(); editor.save_draft.return_value = saved; editor.EditorError = type('EditorError', (Exception,), {})
     editor.NativeTableError = type('NativeTableError', (editor.EditorError,), {})
     editor.ImageUploadTimeout = type('ImageUploadTimeout', (editor.EditorError,), {})
-    editor.LinkInsertionError = type('LinkInsertionError', (editor.EditorError,), {'source_key': 'bad', 'number': 3})
+    editor.LinkInsertionError = type('LinkInsertionError', (editor.EditorError,), {})
     if saved is None:
         editor.save_draft.side_effect = editor.EditorError('save click failed')
     if input_failed in ('native', 'both'):
@@ -115,17 +117,10 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
                 raise editor.ImageUploadTimeout()
             return []
         editor.input_body.side_effect = input_body
-    elif input_failed in ('link_recovered', 'link_omitted'):
-        omissions = []
-
-        def input_body(*args, omitted_link_keys, **kwargs):
-            omissions.append(set(omitted_link_keys))
-            failures = 2 if input_failed == 'link_omitted' else 1
-            if len(omissions) <= failures:
-                raise editor.LinkInsertionError()
-            return ['https://good.test/']
-
-        editor.input_body.side_effect = input_body
+    elif input_failed == 'link_blocked':
+        editor.input_body.side_effect = editor.LinkInsertionError('uncertain link')
+    elif input_failed == 'link_omitted':
+        editor.input_body.return_value = ['https://good.test/']
     elif input_failed:
         editor.input_body.side_effect = editor.EditorError('table input failed')
     cfg = types.ModuleType('config'); cfg.load_config = lambda *a: types.SimpleNamespace(blog_id='', category=None)
@@ -135,7 +130,7 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
     from contextlib import contextmanager
     @contextmanager
     def chrome_session(*args, restart_if_idle=False, recovery_tab_url=None):
-        assert restart_if_idle
+        assert not restart_if_idle
         assert recovery_tab_url.startswith('about:blank#naver-draft-')
         pages[0].url = recovery_tab_url
         context.pages = [MagicMock(url='https://example.com/existing-draft'), *pages[:int(recovered)]]
@@ -150,7 +145,7 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
     monkeypatch.setitem(sys.modules, 'login_session.session', session)
     spec = importlib.util.spec_from_file_location('publish_test_main' , Path(__file__).parents[1]/'source/NaverAutoWrite/main.py')
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-    body_failed = input_failed in (True, 'both')
+    body_failed = input_failed in (True, 'both', 'link_blocked')
     assert module.main() == (2 if body_failed else ((0 if saved else 7) if authenticated else 2))
     editor.publish.assert_not_called()
     if authenticated and not body_failed:
@@ -158,6 +153,13 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
     assert editor.save_draft.call_count == int(authenticated and not body_failed)
     if authenticated:
         assert editor.open_editor.call_args_list[0].args[0] is pages[0]
+        pages[0].bring_to_front.assert_called_once()
+    for page in pages:
+        page.close.assert_not_called()
+        if authenticated and saved and not body_failed and page is editor.save_draft.call_args.args[0]:
+            page.goto.assert_called_once_with('about:blank#naver-draft-idle', timeout=5000)
+        else:
+            page.goto.assert_not_called()
     context.pages[0].close.assert_not_called()
     if input_failed in ('native', 'both', 'image', 'stuck'):
         body_calls = 4 if input_failed == 'stuck' else 2
@@ -176,13 +178,14 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
         if confirmation.exists():
             assert module.main() == 0
             assert editor.save_draft.call_count == 1
-    if input_failed in ('link_recovered', 'link_omitted'):
-        expected_omissions = [set(), set()]
-        if input_failed == 'link_omitted':
-            expected_omissions.append({'bad'})
-        assert omissions == expected_omissions
-        editor.save_draft.assert_called_once_with(pages[len(omissions) - 1])
-        assert all(page.close.call_count == int(saved) for page in pages[:len(omissions)])
+    if input_failed in ('link_blocked', 'link_omitted'):
+        assert context.new_page.call_count == 1 - int(recovered)
+        editor.input_body.assert_called_once()
+        if input_failed == 'link_blocked':
+            pages[0].close.assert_not_called()
+            editor.save_draft.assert_not_called()
+        else:
+            editor.save_draft.assert_called_once_with(pages[0])
     elif input_failed:
         context.new_page.return_value.close.assert_not_called()
     if authenticated and not saved:

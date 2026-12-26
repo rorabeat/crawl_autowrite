@@ -352,6 +352,22 @@ def _draft_tab_endpoint(endpoint, target):
                 client.close()
 
 
+def _idle_draft_target(endpoint: str, url: str) -> str | None:
+    """Only attach to a parked writer, never to an existing editor."""
+    try:
+        import websocket
+    except ImportError:
+        return None
+    try:
+        with _local_chrome_cdp(endpoint, websocket, timeout=1) as send:
+            for target in send('Target.getTargets', 1)['targetInfos']:
+                if target['type'] == 'page' and target['url'] + target.get('urlFragment', '') == url:
+                    return target['targetId']
+    except (OSError, websocket.WebSocketException, KeyError, TypeError, ValueError) as exc:
+        print(f'진단: 발행용 대기 탭 조회 실패 ({type(exc).__name__})', flush=True)
+    return None
+
+
 def _open_recovery_tab(endpoint: str, url: str) -> str | None:
     try:
         import websocket
@@ -486,7 +502,10 @@ def chrome_session(playwright, profile: Path, *, ready_timeout=20, restart_if_id
     restarted = False
     recovery_target = None
     recovery_connections = ExitStack()
+    keep_writer = recovery_tab_url is not None and not restart_if_idle
     manual_retry = CHROME_DRAFT_RETRY if restart_if_idle else CHROME_CLOSE_HINT + ' 같은 작업을 다시 시도하세요.'
+    if keep_writer:
+        manual_retry = '기존 Chrome과 탭을 유지합니다. 연결 상태를 확인하고 임시저장을 다시 시도하세요.'
     try:
         last_cdp_error = None
 
@@ -515,7 +534,17 @@ def chrome_session(playwright, profile: Path, *, ready_timeout=20, restart_if_id
                     print(f'진단: 기존 Chrome CDP {step} (경과={time.monotonic()-started:.2f}초, 제한={timeout}ms, 결과={last_cdp_error or "연결 완료"})', flush=True)
 
         previous_endpoint = chrome_endpoint(profile)
-        browser = connect(previous_endpoint, step='첫 연결', preserve_defaults=True)
+        if keep_writer and previous_endpoint:
+            recovery_target = _idle_draft_target(previous_endpoint, recovery_tab_url)
+            if recovery_target:
+                try:
+                    writer_endpoint = recovery_connections.enter_context(
+                        _draft_tab_endpoint(previous_endpoint, recovery_target))
+                    browser = connect(writer_endpoint, timeout=8000, step='대기 탭 연결', preserve_defaults=True)
+                except (ImportError, OSError) as exc:
+                    print(f'진단: 대기 탭 전용 연결 준비 실패 ({type(exc).__name__})', flush=True)
+        if browser is None:
+            browser = connect(previous_endpoint, step='첫 연결', preserve_defaults=True)
         endpoint_live = False
         if browser is None and previous_endpoint is not None:
             try:
@@ -538,12 +567,13 @@ def chrome_session(playwright, profile: Path, *, ready_timeout=20, restart_if_id
             if browser is None:
                 print(f'진단: 기존 Chrome CDP 재연결 예외={last_cdp_error}', flush=True)
                 _probe_browser_cdp(previous_endpoint)
-                if not restart_if_idle:
+                if not restart_if_idle and not keep_writer:
                     raise BrowserConnectionError(
                         '발행용 Chrome은 실행 중이지만 제어 연결이 열리지 않습니다. ' + manual_retry
                     )
                 if recovery_tab_url is not None:
-                    recovery_target = _open_recovery_tab(previous_endpoint, recovery_tab_url)
+                    if recovery_target is None:
+                        recovery_target = _open_recovery_tab(previous_endpoint, recovery_tab_url)
                     if recovery_target is not None:
                         try:
                             tab_endpoint = recovery_connections.enter_context(
@@ -553,6 +583,8 @@ def chrome_session(playwright, profile: Path, *, ready_timeout=20, restart_if_id
                             tab_endpoint = previous_endpoint
                         browser = connect(tab_endpoint, timeout=8000, step='복구 탭 연결', preserve_defaults=True)
                 if browser is None:
+                    if keep_writer:
+                        raise BrowserConnectionError('발행용 Chrome 제어 연결 실패. ' + manual_retry)
                     if recovery_target is not None:
                         _close_unused_recovery_tab(previous_endpoint, recovery_target, recovery_tab_url)
                         recovery_target = None
@@ -636,7 +668,7 @@ def chrome_session(playwright, profile: Path, *, ready_timeout=20, restart_if_id
     finally:
         # Playwright.stop disconnects the transport; never close the default context.
         recovery_connections.close()
-        if recovery_target is not None:
+        if recovery_target is not None and not keep_writer:
             _close_unused_recovery_tab(previous_endpoint, recovery_target, recovery_tab_url)
         if startup_stderr is not None:
             startup_stderr.close()

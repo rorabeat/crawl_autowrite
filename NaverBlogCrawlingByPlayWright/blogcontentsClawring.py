@@ -49,17 +49,39 @@ def get_base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def load_project_dotenv() -> bool:
-    """
-    프로젝트 루트(스크립트 또는 exe와 같은 폴더)의 .env 를 로드한다.
-    현재 작업 디렉터리와 무관하게 API 키 등을 읽을 수 있다.
-    """
+def search_blog_items(keyword: str, count: int) -> List[Dict[str, Any]]:
+    names = ("NAVER_API_HUB_CLIENT_ID", "NAVER_API_HUB_CLIENT_SECRET")
+    configured = os.environ
+    if not any(name in configured for name in names):
+        from dotenv import dotenv_values
+
+        configured = dotenv_values(
+            os.path.join(get_base_dir(), ".env"), interpolate=False, encoding="utf-8-sig",
+        )
+    client_id, client_secret = ((configured.get(name) or "").strip() for name in names)
+    if not client_id or not client_secret:
+        raise RuntimeError("NAVER API HUB Client ID와 Client Secret을 설정해 주세요.")
+
     try:
-        from dotenv import load_dotenv
-    except ImportError:
-        return False
-    env_path = os.path.join(get_base_dir(), ".env")
-    return load_dotenv(env_path)
+        response = requests.get(
+            "https://naverapihub.apigw.ntruss.com/search/v1/blog",
+            headers={"X-NCP-APIGW-API-KEY-ID": client_id, "X-NCP-APIGW-API-KEY": client_secret},
+            params={"query": keyword, "display": min(count, 100), "start": 1, "sort": "sim"},
+            timeout=30,
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        raise RuntimeError("NAVER API HUB 블로그 검색 연결 실패") from None
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"NAVER API HUB 블로그 검색 요청 실패 (HTTP {response.status_code})")
+    try:
+        payload = response.json()
+    except ValueError:
+        raise RuntimeError("NAVER API HUB 블로그 검색 응답이 올바르지 않습니다.") from None
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise RuntimeError("NAVER API HUB 블로그 검색 결과를 읽을 수 없습니다.")
+    return items
 
 
 def _safe_folder_name(name: str) -> str:
@@ -568,48 +590,8 @@ def get_blog_posts_by_keyword(keyword: str, count: int) -> List[str]:
     """
     키워드로 블로그 검색하여 포스트 URL들 반환
     """
-    try:
-        # 환경변수 로드
-        import os
-        load_project_dotenv()
-
-        client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
-        client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
-
-        if not client_id or not client_secret:
-            raise RuntimeError("NAVER_CLIENT_ID와 NAVER_CLIENT_SECRET 환경변수가 필요합니다.")
-
-        # 네이버 검색 API로 블로그 글 검색
-        search_url = "https://openapi.naver.com/v1/search/blog.json"
-        headers = {
-            "X-Naver-Client-Id": client_id,
-            "X-Naver-Client-Secret": client_secret
-        }
-
-        params = {
-            "query": keyword,
-            "display": min(count, 100),  # 최대 10개로 제한 (네이버 API 제한)
-            "start": 1,
-            "sort": "sim"  # 정확도순 정렬
-        }
-
-        response = requests.get(search_url, headers=headers, params=params)
-        response.raise_for_status()
-
-        search_results = response.json()
-
-        post_urls = []
-        if "items" in search_results:
-            for item in search_results["items"]:
-                post_url = item.get("link", "")
-                if post_url and "blog.naver.com" in post_url:
-                    # 네이버 블로그 URL만 필터링
-                    post_urls.append(post_url)
-
-        return post_urls[:count]  # 요청한 갯수만큼 반환
-
-    except Exception as e:
-        raise RuntimeError(f"블로그 검색 실패: {e}")
+    post_urls = [item.get("link", "") for item in search_blog_items(keyword, count)]
+    return [url for url in post_urls if url and "blog.naver.com" in url][:count]
 
 
 def crawl_multiple_posts(

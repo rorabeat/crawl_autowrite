@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -14,19 +13,7 @@ def run(crawler_dir: Path, keyword: str, count: int, work_dir: Path) -> None:
     from bs4 import BeautifulSoup
     from style_multitask.profile import analyze_first_html
 
-    crawler_module.load_project_dotenv()
-    client_id = os.getenv("NAVER_CLIENT_ID", "").strip()
-    client_secret = os.getenv("NAVER_CLIENT_SECRET", "").strip()
-    if not client_id or not client_secret:
-        raise RuntimeError("네이버 검색 API 자격증명이 설정되지 않았습니다.")
-    response = crawler_module.requests.get(
-        "https://openapi.naver.com/v1/search/blog.json",
-        headers={"X-Naver-Client-Id": client_id, "X-Naver-Client-Secret": client_secret},
-        params={"query": keyword, "display": min(count, 100), "start": 1, "sort": "sim"},
-        timeout=30,
-    )
-    response.raise_for_status()
-    items = response.json().get("items", [])
+    items = crawler_module.search_blog_items(keyword, count)
     ranked = [(rank, item.get("link", "")) for rank, item in enumerate(items, 1)
               if "blog.naver.com" in item.get("link", "")][:count]
     if not ranked:

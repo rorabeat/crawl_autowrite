@@ -1,11 +1,64 @@
+import json
+import sys
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from source.core import blog_style, shopping_session
 from source.ui import app
-from source.style_multitask import storage
+from source.style_multitask import crawl_worker, runner, storage
+
+
+def test_style_crawler_preserves_hub_search_rank(monkeypatch, tmp_path):
+    first_url = "https://blog.naver.com/first/1"
+    second_url = "https://blog.naver.com/second/2"
+    search = Mock(return_value=[
+        {"link": "https://example.com/other"},
+        {"link": first_url},
+        {"link": second_url},
+    ])
+    crawler = Mock()
+    crawler.session.get.return_value.content = b"<p>Sample body</p>"
+    crawler.extract_title.return_value = "First"
+    crawler.crawl_blog_post.return_value = ("Second", "Second body", None, None, None)
+    monkeypatch.setitem(sys.modules, "blogcontentsClawring", SimpleNamespace(
+        search_blog_items=search,
+        NaverBlogCrawler=lambda: crawler,
+        _browser_headers=lambda **kwargs: {},
+    ))
+    profile = SimpleNamespace(body_text="First body", public_metrics=lambda: {"body_chars": 10})
+    monkeypatch.setitem(
+        sys.modules, "style_multitask.profile",
+        SimpleNamespace(analyze_first_html=lambda html: profile),
+    )
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+    crawl_worker.run(tmp_path, "example", 3, tmp_path)
+
+    search.assert_called_once_with("example", 3)
+    manifest = json.loads((tmp_path / "source_manifest.json").read_text(encoding="utf-8"))
+    assert [
+        (item["filtered_rank"], item["search_rank_raw"], item["url"])
+        for item in manifest["sources"]
+    ] == [(1, 2, first_url), (2, 3, second_url)]
+
+
+def test_style_launcher_passes_hub_settings_to_crawler(monkeypatch, tmp_path):
+    environment = {"NAVER_API_HUB_CLIENT_ID": "fake", "NAVER_API_HUB_CLIENT_SECRET": "fake-secret"}
+    monkeypatch.setattr(runner, "RUNS_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "crawler_environment", lambda: environment)
+    monkeypatch.setattr(runner.config, "parse_ai_model", lambda model: ("codex", model))
+    run = Mock(return_value=runner.subprocess_runner.CANCELED_RC)
+    monkeypatch.setattr(runner.subprocess_runner, "run", run)
+    context = runner.pipeline.PipelineContext(keyword="example", crawl_count=3)
+
+    result = runner.run_style_pipeline(context)
+
+    run.assert_called_once()
+    assert run.call_args.kwargs["env"] == environment
+    assert result["steps"]["crawl"]["status"] == "canceled"
 
 
 @pytest.fixture

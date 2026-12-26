@@ -296,6 +296,53 @@ def test_recovery_tab_preserves_existing_browser(session, tmp_path, monkeypatch,
     launch.assert_not_called()
 
 
+def test_writer_never_restarts_live_chrome(session, tmp_path, monkeypatch):
+    (tmp_path / 'DevToolsActivePort').write_text('1234\n/devtools/browser/existing')
+    pw = MagicMock()
+    pw.chromium.connect_over_cdp.side_effect = TimeoutError()
+    monkeypatch.setattr(session, '_idle_draft_target', lambda *_: None)
+    monkeypatch.setattr(session, '_chrome_endpoint_is_live', lambda _: True)
+    monkeypatch.setattr(session, '_probe_browser_cdp', MagicMock())
+    monkeypatch.setattr(session, '_open_recovery_tab', lambda *_: 'writer')
+    for name in ('_restart_idle_app_chrome', '_close_unused_recovery_tab', 'launch_profile_chrome'):
+        monkeypatch.setattr(session, name, MagicMock(side_effect=AssertionError(name)))
+    with pytest.raises(session.BrowserConnectionError, match='기존 Chrome과 탭을 유지'):
+        with session.chrome_session(pw, tmp_path, recovery_tab_url='about:blank#naver-draft-idle'):
+            pytest.fail('unexpected connection')
+
+
+def test_reuse_parked_writer_in_chromium(session, tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    marker = 'about:blank#naver-draft-idle'
+    with sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip('local Chromium unavailable')
+        original = pw.chromium.launch_persistent_context(
+            tmp_path, headless=True, args=['--remote-debugging-port=0'])
+        try:
+            old = original.pages[0]
+            old.set_content('<input value="unsaved">')
+            writer = original.new_page()
+            writer.goto(marker)
+            endpoint = session.chrome_endpoint(tmp_path)
+            target = session._idle_draft_target(endpoint, marker)
+            assert target
+            for _ in range(2):
+                with session.chrome_session(pw, tmp_path, recovery_tab_url=marker) as ctx:
+                    assert [p.url for p in ctx.pages] == [marker]
+                    tab = ctx.pages[0]
+                    tab.bring_to_front()
+                    tab.goto('data:text/html,draft')
+                    assert session._idle_draft_target(endpoint, marker) is None
+                    tab.goto(marker)
+                assert session._idle_draft_target(endpoint, marker) == target
+            assert old.input_value('input') == 'unsaved'
+            assert len(original.pages) == 2
+        finally:
+            original.close()
+
+
 def test_recovery_isolates_existing_tabs_in_chromium(session, tmp_path):
     from playwright.sync_api import sync_playwright
 

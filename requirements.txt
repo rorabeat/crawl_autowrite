@@ -7,6 +7,7 @@ PySide6>=6.11.0
 # requests는 다른 패키지(google-api-core 등)의 전이 의존성으로 이미 깔려 있었지만 직접
 # 사용하므로 명시한다.
 requests>=2.31.0
+python-dotenv>=1.0.0
 Pillow>=10.0.0
 
 # 공개 블로그의 HTML 본문과 문체 구조 분석

@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>키워드 분석 · 네이버 블로그 자동 작성 오케스트레이터</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#202020;color:#eee;font:14px/1.55 "Segoe UI","Malgun Gothic",sans-serif;color-scheme:dark;--blue:#62ceff;font-variant-numeric:tabular-nums}
+header,footer,.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,footer{padding:9px 16px;background:#191919}header b,em,.active,strong{color:var(--blue)}em{font-style:normal}small,footer,.muted{color:#bcbfc3;font-size:13px}.push{margin-left:auto}
+main{display:grid;grid-template-columns:205px minmax(0,1fr) 286px;min-height:calc(100vh - 88px)}
+nav,section,aside{padding:20px}nav{background:#2b2b2b;padding:12px 6px;border-right:1px solid #414141}aside{border-left:1px solid #404040;background:#242424}
+button,input,select,.box,dialog{border:1px solid #484848;border-radius:5px;background:#303030;color:inherit;font:inherit;padding:6px 13px}
+button{cursor:pointer}button:hover{background:#414141}button:disabled{opacity:.45;cursor:default}button.primary{background:var(--blue);color:#102631;font-weight:600;border-color:transparent}input{background:#222;accent-color:var(--blue)}input:focus{outline:1px solid var(--blue)}input[type=number]{width:88px;padding:5px}input[type=checkbox]{width:16px;height:16px;vertical-align:middle;cursor:pointer}
+nav div,nav button{display:block;padding:6px 12px;width:100%;text-align:left;background:none;border:0}nav button{padding-left:35px}nav .active{background:#3b3b3b;box-shadow:inset 3px 0 var(--blue);color:white}nav div{margin-top:6px}
+h1,h2,p{margin:0}h1{font-size:22px}h2{font-size:15px;font-weight:600}section,.stack{display:flex;flex-direction:column;gap:16px}.box{padding:15px;background:#2b2b2b;border-color:#404040}.grow{flex:1;min-width:130px}.filters{margin-top:14px;gap:16px}.filters label{white-space:nowrap}
+.scroll{overflow:auto;border:1px solid #404040;border-radius:6px;max-height:55vh}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:right}th,td{padding:10px 12px;border-bottom:1px solid #393939}th{background:#303030;color:#ccc;font-weight:500;position:sticky;top:0;z-index:1}td:nth-child(2),th:nth-child(2){text-align:left}tr{background:#262626}tr:hover{background:#303030}tr:has(:checked){background:#243c48}td:first-child,th:first-child{width:38px;padding-right:0}.bar{display:inline-block;width:62px;background:#484848;height:5px;border-radius:3px;margin-right:10px;vertical-align:middle;overflow:hidden}.bar i{display:block;height:100%;background:var(--blue)}.good{color:#73dfb5}
+progress{width:100%;height:6px;accent-color:var(--blue);display:block;margin:12px 0}aside p{margin-top:8px}hr{border:0;border-top:1px solid #414141;margin:22px 0}#log{font-size:13px;line-height:2;overflow:auto;max-height:240px}dialog{max-width:min(92vw,560px);padding:22px}dialog::backdrop{background:#0009}#bodyText{white-space:pre-wrap;margin:18px 0;line-height:1.9;overflow-wrap:anywhere}
+@media(max-width:1200px){main{grid-template-columns:175px minmax(0,1fr)}aside{grid-column:2;display:grid;grid-template-columns:1fr 1fr;gap:15px}aside hr{display:none}aside article:last-child{grid-column:1/-1}}
+@media(max-width:760px){main,aside{display:block}nav div{display:none}nav{display:flex;overflow:auto}nav button{width:auto;white-space:nowrap;padding:6px 10px}section,aside{padding:12px}article{margin-bottom:18px}}
+</style>
+<header><b>↗</b> 네이버 블로그 자동 작성 오케스트레이터 <small class="push">인터페이스 시안 · 예시 데이터</small><button onclick="openSettings()">API 설정</button><button onclick="showPlan()">구현 계획</button></header>
+<main>
+<nav><div>⌄　기본 글쓰기</div><button onclick="queueView()">일반 글쓰기</button><button onclick="queueView()">작업 진행 현황</button>
+<div>⌄　수익화 글쓰기</div><button onclick="info('네이버 커넥트','기존 수익화 글쓰기 화면으로 이동합니다.')">네이버 커넥트</button>
+<div>⌄　키워드 분석</div><button class="active" onclick="view(false)">키워드 발굴</button><button id="savedNav" onclick="view(true)">저장된 키워드</button>
+<button onclick="openSettings()">설정</button><div>　　블로그 스타일 분석</div></nav>
+<section>
+<div class="row"><h1 id="heading">키워드 발굴</h1><small class="push">네이버 검색 기준 · 오늘 포함 30일</small></div>
+<div class="box">
+<form class="row" id="searchForm"><label for="seed">대표 키워드</label><input class="grow" required maxlength="30" id="seed" value="국내 온천" placeholder="예) 겨울 여행"><button class="primary" id="run">연관 키워드 분석</button><button type="button" id="stop" disabled>중지</button></form>
+<div class="row filters"><label>월간 검색량 <input id="minimum" type="number" min="0" value="1000"> 이상</label><label>30일 발행량 <input id="maximum" type="number" min="0" value="100"> 이하</label><label>경쟁률 <input id="ratio" type="number" min="0" step=".1" value="5"> % 이하</label><label><input type="checkbox" id="only" checked> 조건 충족만</label></div>
+</div>
+<div class="row"><h2>분석 결과　<strong id="count"></strong></h2><select class="push" id="sort" aria-label="정렬"><option>경쟁률 낮은 순</option><option>검색량 많은 순</option><option>발행량 적은 순</option></select><button id="csv">CSV 저장</button></div>
+<div class="scroll"><table><thead><tr><th><input id="all" type="checkbox" aria-label="전체 선택"></th><th>키워드</th><th>월간 검색량</th><th>7일 발행</th><th>30일 발행</th><th>경쟁률</th></tr></thead><tbody id="rows"></tbody></table></div>
+<small>경쟁률 = 30일 발행량 ÷ 월간 검색량 × 100　·　조회 한도에 도달한 결과는 ‘이상’으로 표시하고 필터에서 제외합니다.</small>
+<div class="row"><strong id="selected"></strong><button class="push" id="save">선택 저장</button><button class="primary" id="add">글쓰기 대기열에 추가</button></div>
+</section>
+<aside>
+<article><div class="row"><h2>글쓰기 진행 현황</h2><em class="push">● 진행 중</em></div><p>작업 #12 · 맘스터치 할인</p><progress value="33" max="100"></progress><small>AI 글·이미지 작성　2 / 6 단계</small><p><button onclick="queueView()" id="queueButton">대기 중 5건 보기</button></p></article><hr>
+<article><div class="row"><h2>키워드 분석</h2><span class="good push" id="state">완료</span></div><p id="subject">국내 온천</p><progress id="meter" value="12" max="12"></progress><small id="done"></small></article><hr>
+<article><h2>분석 로그</h2><div id="log"><p>대표 키워드 입력 · 국내 온천</p><p>연관 키워드 12개 수집</p><p>검색량 및 발행량 조회 완료</p></div></article>
+</aside></main>
+<footer><span id="notice" role="status">예시 모드 · 분석과 대기열 추가는 이 화면에서만 실행됩니다.</span><span class="push">저장 및 대기열은 새로고침 시 초기화됩니다.</span></footer>
+<dialog id="popup"><h2 id="titleText"></h2><div id="bodyText"></div><form method="dialog"><button class="primary">닫기</button></form></dialog>
+<script>
+const $ = id => document.getElementById(id);
+const samples = [
+ ['가족탕',8500,3,28],['숙소 추천',5200,5,35],['노천탕',4300,8,42],['부모님 여행',3200,12,72],
+ ['호텔',6400,16,88],['당일치기',2400,7,64],['여행 코스',1800,9,61],['아이와',1240,4,55],
+ ['리조트',900,7,44],['스파',1200,18,95],['추천',8700,41,220],['여행',25000,325,1000]
+];
+function makeRows(seed){
+ return samples.map(([suffix,volume,week,month])=>({name:seed+' '+suffix,volume,week,month,rate:month===1000?Infinity:month*100/volume}));
+}
+let data=makeRows('국내 온천'), visible=[], savedView=false, timer;
+const saved=new Map(), chosen=new Set(), queue=new Set(['맘스터치 옛날통닭','왜관 버터트','크리스마스 데이트','국내 온천 여행 추천','코스트코 12월 넷째주 할인']);
+function info(title,body){
+ $('titleText').textContent=title;
+ $('bodyText').textContent=body;
+ $('popup').showModal();
+}
+function showPlan(){
+ info('키워드 분석 · 구현 계획',[
+ '1. 기존 앱에 키워드 발굴과 저장 목록을 추가합니다. 글쓰기와 분석은 별도 작업 스레드에서 실행하고 진행률과 취소 신호를 분리합니다.',
+ '2. 검색광고 API로 연관어와 PC·모바일 검색량을 가져옵니다. 블로그 검색 API에서 최신순으로 조회해 링크 중복을 제거하고 한국 시간 기준 7일·30일 글 수를 집계합니다.',
+ '3. 검색 결과에 포함된 글을 기준으로 합니다. 한도 초과와 조회 실패를 구분하고 실패한 항목만 재시도합니다. API 키는 기존 설정 화면에서 관리합니다.',
+ '4. 선택한 키워드는 전용 DB에 저장합니다. 대기열 추가 시 기존 글쓰기 설정을 확인하고 중복을 건너뜁니다. 앱 종료 시 분석 중지와 저장을 마친 뒤 종료합니다.'
+ ].join('\n\n'));
+}
+function queueView(){info('작업 진행 현황','진행 중　#12 맘스터치 할인\n\n대기 중 '+queue.size+'건\n'+[...queue].join('\n'))}
+function notify(message){
+ $('notice').textContent=message;
+ const line=document.createElement('p');
+ line.textContent=message;
+ $('log').prepend(line);
+}
+function view(flag){
+ savedView=flag;
+ $('savedNav').classList.toggle('active',flag);
+ document.querySelector('nav button:nth-of-type(4)').classList.toggle('active',!flag);
+ $('heading').textContent=flag?'저장된 키워드':'키워드 발굴';
+ $('save').textContent=flag?'저장 목록에서 삭제':'선택 저장';
+ chosen.clear();
+ render();
+}
+function update(){
+ $('selected').textContent=chosen.size+'개 선택';
+ $('save').disabled=$('add').disabled=!chosen.size;
+ $('all').checked=!!visible.length&&chosen.size===visible.length;
+ $('all').indeterminate=chosen.size>0&&chosen.size<visible.length;
+}
+function render(){
+ const list=savedView?[...saved.values()]:data;
+ visible=list.filter(r=>!$('only').checked||(isFinite(r.rate)&&r.volume>=Number($('minimum').value)&&r.month<=Number($('maximum').value||Infinity)&&r.rate<=Number($('ratio').value||Infinity)));
+ visible.sort((a,b)=>[a.rate-b.rate,b.volume-a.volume,a.month-b.month][$('sort').selectedIndex]);
+ for(const key of chosen)if(!visible.some(r=>r.name===key))chosen.delete(key);
+ $('count').textContent=visible.length+' / '+list.length+'개';
+ $('done').textContent=data.length+' / 12개 분석';
+ $('rows').replaceChildren();
+ for(const r of visible){
+  const row=$('rows').insertRow();
+  const check=document.createElement('input');
+  check.type='checkbox';
+  check.setAttribute('aria-label',r.name);
+  check.checked=chosen.has(r.name);
+  check.onchange=()=>{if(check.checked)chosen.add(r.name);else chosen.delete(r.name);update()};
+  row.insertCell().append(check);
+  for(const value of [r.name,r.volume.toLocaleString('ko-KR'),r.week,r.month===1000?'1,000 이상':r.month])row.insertCell().textContent=value;
+  const cell=row.insertCell();
+  if(isFinite(r.rate)){
+   cell.innerHTML='<span class="bar"><i style="width:'+Math.min(100,r.rate*15)+'%"></i></span>'+r.rate.toFixed(2)+'%';
+   if(r.rate<1)cell.className='good';
+  }else cell.textContent='—';
+ }
+ if(!visible.length){
+  const empty=$('rows').insertRow().insertCell();
+  empty.colSpan=6;
+  empty.textContent='표시할 키워드가 없습니다.';
+ }
+ $('csv').disabled=!visible.length;
+ update();
+}
+for(const id of ['minimum','maximum','ratio','only','sort'])$(id).oninput=render;
+$('all').onchange=()=>{chosen.clear();if($('all').checked)visible.forEach(r=>chosen.add(r.name));render()};
+$('save').onclick=()=>{
+ for(const r of visible)if(chosen.has(r.name)){
+  if(savedView)saved.delete(r.name);else saved.set(r.name,r);
+ }
+ notify('저장된 키워드 총 '+saved.size+'개');
+ chosen.clear();render();
+};
+$('add').onclick=()=>{
+ const before=queue.size;
+ chosen.forEach(name=>queue.add(name));
+ $('queueButton').textContent='대기 중 '+queue.size+'건 보기';
+ notify('대기열에 '+(queue.size-before)+'건 추가 · 중복 '+(chosen.size-queue.size+before)+'건 제외');
+ chosen.clear();render();queueView();
+};
+function finish(state){
+ clearInterval(timer);
+ $('state').textContent=state;
+ $('run').disabled=false;
+ $('stop').disabled=true;
+ notify('분석 '+state+' · '+data.length+'개');
+}
+$('stop').onclick=()=>finish('중지');
+$('searchForm').onsubmit=e=>{
+ e.preventDefault();
+ const seed=$('seed').value.trim();
+ if(!seed)return;
+ const batch=makeRows(seed);
+ data=[];view(false);
+ $('subject').textContent=seed;
+ $('meter').value=0;
+ $('state').textContent='분석 중';
+ $('run').disabled=true;
+ $('stop').disabled=false;
+ notify(seed+' · 예시 분석 시작');
+ timer=setInterval(()=>{
+  data.push(batch[data.length]);
+  $('meter').value=data.length;
+  render();
+  if(data.length===batch.length)finish('완료');
+ },450);
+};
+$('csv').onclick=()=>{
+ const lines=['키워드,월간 검색량,7일 발행,30일 발행,경쟁률'];
+ for(const r of visible){
+  const name=r.name.replace(/^[=+@-]/,"'$&").replaceAll('"','""');
+  lines.push(['"'+name+'"',r.volume,r.week,r.month===1000?'1000 이상':r.month,isFinite(r.rate)?r.rate.toFixed(2)+'%':''].join(','));
+ }
+ const link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob(['\uFEFF'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'}));
+ link.download='키워드분석_예시.csv';
+ link.click();
+ setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+render();
+</script><dialog id="settingsPanel" style="width:540px">
+<div class="row"><h1>설정</h1><button class="push" onclick="$('settingsPanel').close()">닫기</button></div>
+<p class="muted">네이버 로그인 · 쇼핑 커넥트</p>
+<hr style="margin:12px 0">
+<h2>키워드 분석 API</h2>
+<p style="color:#ffdc91;margin:8px 0">시안에서는 가상 값만 입력하세요. 입력값은 전송하거나 저장하지 않습니다.</p>
+<div id="groups" class="stack"></div>
+</dialog>
+<script>
+function openSettings(){
+ $('settingsPanel').showModal();
+}
+for(const [name,fields] of [['네이버 검색 · 블로그 발행량',['Client ID','Client Secret']],['네이버 검색광고 · 월간 검색량',['Customer ID','API Key','Secret Key']]]){
+ const panel=document.createElement('form');
+ panel.className='box';
+ panel.autocomplete='off';
+ panel.innerHTML='<h2>'+name+'</h2>'+fields.map(field=>'<label style="display:grid;grid-template-columns:110px 1fr;align-items:center;margin:8px 0">'+field+'<input style="min-width:0" type="password" required placeholder="예시 값 입력"></label>').join('')+
+ '<div class="row"><label><input type="checkbox"> 표시</label><button type="button">입력 확인</button><button class="primary">저장</button><button type="reset">삭제</button></div><small role="status">미설정</small>';
+ const inputs=[...panel.querySelectorAll('input[required]')];
+ const status=panel.querySelector('small');
+ const reveal=panel.querySelector('input[type=checkbox]');
+ reveal.onchange=()=>inputs.forEach(input=>input.type=reveal.checked?'text':'password');
+ function valid(){
+  const ok=inputs.every(input=>input.value.trim());
+  status.textContent=ok?'입력 완료 · 실제 인증은 앱에서 진행합니다.':'모든 항목을 입력하세요.';
+  return ok;
+ }
+ panel.querySelector('button').onclick=valid;
+ panel.onsubmit=event=>{
+  event.preventDefault();
+  if(!valid())return;
+  panel.reset();
+  status.textContent='설정됨 · 시안에서는 상태만 표시합니다.';
+ };
+ panel.onreset=()=>{
+  inputs.forEach(input=>input.type='password');
+  status.textContent='미설정';
+ };
+ $('settingsPanel').addEventListener('close',()=>{
+  reveal.checked=false;
+  reveal.onchange();
+  inputs.forEach(input=>input.value='');
+  if(!status.textContent.startsWith('설정됨'))status.textContent='미설정';
+ });
+ $('groups').append(panel);
+}
+</script></html>
+

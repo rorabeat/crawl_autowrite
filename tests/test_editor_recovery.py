@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 
 @pytest.fixture
@@ -34,9 +34,66 @@ def test_open_editor_rechecks_late_popups_before_marking_editor_ready(editor, mo
 
     assert editor.open_editor(page, 'example') is frame
 
+    page.goto.assert_called_once()
     assert recovery.call_args_list == [call(frame), call(frame)]
     assert title.click.call_args_list == [call(trial=True, timeout=3000), call(trial=True, timeout=10000)]
     body.first.wait_for.assert_called_once_with(state='visible', timeout=10000)
+
+
+@pytest.mark.parametrize('failed_stage', ['글쓰기 페이지 이동', '글쓰기 프레임 표시 대기',
+                                          '제목 영역 조작 대기', '본문 영역 표시 대기'])
+def test_open_editor_reopens_same_page_after_preparation_timeout(editor, monkeypatch, capsys, failed_stage):
+    page = MagicMock()
+    page.is_closed.return_value = False
+    frame = page.frame_locator.return_value
+    title = frame.locator(editor.TITLE_SECTION_SELECTOR)
+    body = frame.locator('.se-section-text:visible').first
+    monkeypatch.setattr(editor, '_dismiss_draft_recovery_popup', MagicMock())
+    monkeypatch.setattr(editor, '_dismiss_optional_popups', MagicMock())
+    failing_check = {
+        '글쓰기 페이지 이동': page.goto,
+        '글쓰기 프레임 표시 대기': page.wait_for_selector,
+        '제목 영역 조작 대기': title.click,
+        '본문 영역 표시 대기': body.wait_for,
+    }[failed_stage]
+    timeouts = 4 if failing_check is title.click else 2
+    failing_check.side_effect = [PlaywrightTimeoutError('preparation timeout')] * timeouts + [None]
+
+    assert editor.open_editor(page, 'example') is frame
+
+    url = editor.WRITE_URL_TEMPLATE.format(blog_id='example')
+    assert page.goto.call_args_list == [call(url)] * 3
+    page.close.assert_not_called()
+    assert all(entry.kwargs['trial'] for entry in title.click.call_args_list)
+    log = capsys.readouterr().out
+    assert f'시도=1/3, 단계={failed_stage}' in log
+    assert f'시도=2/3, 단계={failed_stage}' in log
+    assert '에디터 준비 완료 - 시도=3/3' in log
+
+
+@pytest.mark.parametrize(('error', 'page_closed', 'expected_attempts'), [
+    (PlaywrightTimeoutError, False, 3),
+    (PlaywrightTimeoutError, True, 1),
+    (PlaywrightError, False, 1),
+])
+def test_open_editor_stops_when_reopening_is_exhausted_or_unavailable(
+    editor, monkeypatch, capsys, error, page_closed, expected_attempts,
+):
+    page = MagicMock()
+    page.is_closed.return_value = page_closed
+    frame = page.frame_locator.return_value
+    title = frame.locator(editor.TITLE_SECTION_SELECTOR)
+    title.click.side_effect = error('title unavailable')
+    monkeypatch.setattr(editor, '_dismiss_draft_recovery_popup', MagicMock())
+    monkeypatch.setattr(editor, '_dismiss_optional_popups', MagicMock())
+
+    with pytest.raises(editor.EditorError, match=rf'제목 영역 조작 대기, 시도 {expected_attempts}/3'):
+        editor.open_editor(page, 'example')
+
+    assert page.goto.call_count == expected_attempts
+    assert all(entry.kwargs['trial'] for entry in title.click.call_args_list)
+    page.close.assert_not_called()
+    assert capsys.readouterr().out.count('에디터 준비 실패') == expected_attempts
 
 
 @pytest.mark.parametrize('failed_stage', ['제목 영역 클릭', '제목 타이핑', '제목 반영 확인'])
@@ -206,9 +263,9 @@ def test_link_readiness_retry_does_not_submit_twice(editor, monkeypatch, capsys,
     unconfirmed = result in ('click_timeout_unconfirmed', 'popup_stuck')
     url_input.is_visible.return_value = unconfirmed
     if result == 'popup_stuck':
-        frame.locator(editor.LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible').click.side_effect = (
-            PlaywrightTimeoutError('popup did not close')
-        )
+        close_button = frame.locator(editor.LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible')
+        close_button.click.side_effect = PlaywrightTimeoutError('popup did not close')
+        close_button.wait_for.side_effect = PlaywrightTimeoutError('popup stayed visible')
 
     inserted = editor._apply_link(frame, 'link', 0, 'https://example.test/private', link_number=3)
 
@@ -281,24 +338,109 @@ def test_duplicate_citation_drops_only_the_link_in_prose(editor):
     assert "![사진](https://okinawaobaksa.com/example.jpg)" in result
 
 
-def test_body_omits_only_failed_link_and_its_text_on_rebuild(editor, monkeypatch, tmp_path):
+@pytest.mark.parametrize("case", ["source", "unheaded", "prose", "affiliate", "uncertain", "cleanup_failed"])
+def test_body_handles_link_failure_in_the_same_tab(editor, monkeypatch, tmp_path, case):
     frame = MagicMock()
     section = MagicMock()
     monkeypatch.setattr(editor, '_current_text_section', lambda _: section)
-    insert = MagicMock(side_effect=[False, True])
+    insert = MagicMock(side_effect=[False if case == "uncertain" else None, True])
+    cleanup = MagicMock(return_value=case != "cleanup_failed")
     monkeypatch.setattr(editor, '_apply_link', insert)
-    url = 'https://www.youtube.com/watch?v=ZCJFRDHXPSQ'
+    monkeypatch.setattr(editor, '_remove_failed_link', cleanup)
+    url = 'https://naver.me/affiliate' if case == "affiliate" else 'https://bad.test/'
+    failed = f'[실패 출처]({url})'
     parsed = SimpleNamespace(body_lines=[
-        '[정상 출처](https://good.test/)', f'앞 문장 [실패 출처]({url}) 뒤 문장',
+        '참고할 글' if case == "unheaded" else '출처', '[정상 출처](https://good.test/)',
+        f'앞 문장 {failed} 뒤 문장' if case == "prose" else failed,
     ], images=[])
-    with pytest.raises(editor.LinkInsertionError) as error:
-        editor.input_body(frame, parsed, tmp_path)
-    assert error.value.number == 2
-    assert error.value.source_key == editor.source_link_key(url)
-    section.reset_mock()
-    assert editor.input_body(frame, parsed, tmp_path, omitted_link_keys={error.value.source_key}) == ['https://good.test/']
-    assert [entry.args[0] for entry in section.type.call_args_list] == ['정상 출처', '바로가기', '앞 문장 ', ' 뒤 문장']
-    assert [entry.args[3] for entry in insert.call_args_list] == [url, 'https://good.test/']
+    if case in {"affiliate", "uncertain"}:
+        with pytest.raises(editor.LinkInsertionError, match='2번'):
+            editor.input_body(frame, parsed, tmp_path)
+        assert [entry.args[3] for entry in insert.call_args_list] == [url]
+        cleanup.assert_not_called()
+    else:
+        assert editor.input_body(frame, parsed, tmp_path) == ['https://good.test/']
+        cleanup.assert_called_once_with(frame, 1, "실패 출처", link_number=2)
+        if case == "prose":
+            typed = [entry.args[0] for entry in section.type.call_args_list]
+            assert all(word in typed for word in ['앞 문장 ', '실패 출처', ' 뒤 문장'])
+        assert [entry.args[3] for entry in insert.call_args_list] == [url, 'https://good.test/']
+
+
+@pytest.mark.parametrize('visible_control', [None, 'input', 'close'])
+def test_explicit_link_preview_failure_does_not_submit_or_retry(editor, monkeypatch, capsys, visible_control):
+    selectors = {}
+    frame = MagicMock()
+    frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
+    monkeypatch.setattr(editor, '_select_text_occurrence', lambda *_: True)
+    url = 'https://bad.test/'
+    url_input = frame.locator(editor.LINK_URL_INPUT_SELECTOR)
+    url_input.input_value.return_value = url
+    close_button = frame.locator(editor.LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible')
+    if visible_control:
+        control = url_input if visible_control == 'input' else close_button
+        control.wait_for.side_effect = PlaywrightTimeoutError('popup stayed open')
+    frame.get_by_text.return_value.first.is_visible.return_value = True
+    confirm = frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
+    confirm.is_visible.return_value = False
+
+    assert editor._apply_link(frame, '바로가기', 0, url) is (False if visible_control else None)
+    frame.locator(editor.LINK_SEARCH_BUTTON_SELECTOR).click.assert_called_once()
+    close_button.click.assert_called_once()
+    confirm.click.assert_not_called()
+    assert ('링크 팝업 닫힘 확인' in capsys.readouterr().out) == (visible_control is None)
+
+
+@pytest.mark.parametrize("miss_drag", [False, True])
+def test_remove_failed_source_in_chromium(editor, capsys, monkeypatch, miss_drag):
+    if miss_drag:
+        monkeypatch.setattr(editor, "_drag_text_range", lambda *_: False)
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).exists():
+            pytest.skip('local Chromium unavailable')
+        browser = pw.chromium.launch()
+        page = browser.new_page()
+        page.set_content('<iframe width="700" height="360"></iframe>')
+        page.frames[1].set_content("""
+            <div class="se-section-text" contenteditable="true">
+                <p class="se-text-paragraph">본문 바로가기 안내</p>
+                <p class="se-text-paragraph">같은 출처 이름</p>
+                <p class="se-text-paragraph">바로가기</p>
+                <p class="se-text-paragraph"><b>같은 출처</b> 이름</p>
+                <p class="se-text-paragraph">바로가기</p>
+                <p class="se-text-paragraph">남은 출처</p>
+                <p class="se-text-paragraph">바로가기</p>
+            </div>
+            <div class="se-component se-oglink"><a href="/kept">기존 카드</a></div>
+            <script>
+                window.deletionCount = 0;
+                document.addEventListener('keydown', event => {
+                    if (event.key !== 'Backspace') return;
+                    window.deletionCount++;
+                    if (window.blockDeletion) event.preventDefault();
+                });
+            </script>
+        """)
+        frame = page.frame_locator('iframe')
+        body = frame.locator('body')
+        assert not editor._remove_failed_link(frame, 2, '다른 출처', link_number=2)
+        assert body.evaluate('() => deletionCount') == 0
+        assert '단계=삭제 대상 식별' in capsys.readouterr().out
+
+        assert editor._remove_failed_link(frame, 2, '같은 출처 이름', link_number=2)
+        assert [text for text in frame.locator('.se-text-paragraph').all_text_contents() if text.strip()] == [
+            '본문 바로가기 안내', '같은 출처 이름', '바로가기', '남은 출처', '바로가기',
+        ]
+        assert frame.locator(editor.LINK_CARD_SELECTOR).count() == 1
+        assert body.evaluate('() => deletionCount') == 1
+
+        body.evaluate('() => { window.blockDeletion = true; }')
+        assert not editor._remove_failed_link(frame, 2, '남은 출처', link_number=3)
+        assert '단계=삭제 결과 확인' in capsys.readouterr().out
+        assert body.evaluate('() => deletionCount') == 2
+        browser.close()
 
 
 def test_link_refuses_popup_address_changed_after_lookup(editor, monkeypatch):
@@ -309,10 +451,29 @@ def test_link_refuses_popup_address_changed_after_lookup(editor, monkeypatch):
     url = 'https://example.test/'
     frame.locator(editor.LINK_URL_INPUT_SELECTOR).input_value.side_effect = [url, 'https://unrelated.test/']
 
-    assert not editor._apply_link(frame, '공식 안내', 0, url)
+    assert editor._apply_link(frame, '공식 안내', 0, url) is None
 
     confirm = frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
     assert all(call.kwargs.get('trial') for call in confirm.click.call_args_list)
+
+
+def test_link_can_be_removed_after_pre_submit_timeout_when_close_is_verified(editor, monkeypatch, capsys):
+    selectors = {}
+    frame = MagicMock()
+    frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
+    monkeypatch.setattr(editor, '_select_text_occurrence', lambda *_: True)
+    url_input = frame.locator(editor.LINK_URL_INPUT_SELECTOR)
+    url_input.fill.side_effect = PlaywrightTimeoutError('URL field did not accept input')
+    close_button = frame.locator(editor.LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible')
+    close_button.click.side_effect = PlaywrightTimeoutError('click response delayed')
+
+    assert editor._apply_link(frame, '바로가기', 0, 'https://example.test/') is None
+    close_button.click.assert_called_once()
+    close_button.wait_for.assert_called_once_with(state='hidden', timeout=editor.POPUP_CHECK_TIMEOUT_MS)
+    frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled').click.assert_not_called()
+    log = capsys.readouterr().out
+    assert '링크 삽입 요청 전 실패' in log
+    assert '링크 팝업 닫힘 확인' in log
 
 
 @pytest.mark.parametrize('cards', [

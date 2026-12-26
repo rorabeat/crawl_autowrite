@@ -13,7 +13,6 @@ import os
 import hashlib
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 # A frozen GUI can pass its private DLL search directory to this external
 # Python process. Reset it before importing asyncio/Playwright (Winsock).
@@ -94,7 +93,6 @@ def main() -> int:
         page = None
         browser = None
         saved = False
-        link_retry_pages = []
 
         def report_editor_state():
             if browser is not None and not browser.is_connected():
@@ -105,9 +103,8 @@ def main() -> int:
                 print("진단: 작성 중인 에디터 탭을 유지합니다. 자동으로 임시저장하거나 재시도하지 않습니다.", flush=True)
 
         try:
-            recovery_tab_url = f"about:blank#naver-draft-{uuid4().hex}"
-            with chrome_session(playwright, Path(profile), restart_if_idle=True,
-                                recovery_tab_url=recovery_tab_url) as context:
+            recovery_tab_url = "about:blank#naver-draft-idle"
+            with chrome_session(playwright, Path(profile), recovery_tab_url=recovery_tab_url) as context:
                 browser = context.browser
                 with editor.draft_stage("본문 입력 전 인증 확인"):
                     require_chrome_auth(context)
@@ -117,15 +114,18 @@ def main() -> int:
                 # Late uploads must never race a second insertion in the same draft.
                 retried_table = False
                 image_failures: dict[int, int] = {}
-                retried_link_keys: set[str] = set()
-                omitted_link_keys: set[str] = set()
                 while True:
                     with editor.draft_stage("에디터 진입"):
-                        page = recovery_page if recovery_page is not None else context.new_page()
+                        if recovery_page is not None and not recovery_page.is_closed() and recovery_page.url == recovery_tab_url:
+                            page = recovery_page
+                            print("진단: 발행용 대기 탭 사용", flush=True)
+                        else:
+                            page = context.new_page()
                         recovery_page = None
+                        page.bring_to_front()
                         page.on("crash", lambda _: print("진단: 작성 탭의 렌더러가 비정상 종료됐습니다.", flush=True))
                         page.on("close", lambda closed: print(
-                            "진단: 임시저장 완료 후 앱이 작성 탭을 닫았습니다." if saved
+                            "진단: 임시저장 완료 후 작성 탭이 닫혔습니다." if saved
                             else "진단: 저장 확인 전 작성 탭이 닫혔습니다.", flush=True))
                         frame = editor.open_editor(page, config.blog_id)
                         if editor_opened:
@@ -138,20 +138,7 @@ def main() -> int:
                             with editor.draft_stage("본문 입력"):
                                 inserted_urls = editor.input_body(
                                     frame, parsed, base_dir=draft.parent, image_failures=image_failures,
-                                    omitted_link_keys=omitted_link_keys,
                                 )
-                        except editor.LinkInsertionError as exc:
-                            if page.is_closed() or not browser.is_connected() or exc.source_key in omitted_link_keys:
-                                raise
-                            # A timed-out confirmation may still have changed this tab's body.
-                            link_retry_pages.append(page)
-                            if exc.source_key in retried_link_keys:
-                                omitted_link_keys.add(exc.source_key)
-                                print(f"진단: 링크 제외 후 새 탭에서 재작성 - 번호={exc.number}", flush=True)
-                            else:
-                                retried_link_keys.add(exc.source_key)
-                                print(f"진단: 링크 재시도 - 번호={exc.number}, 새 탭에서 다시 작성 (1/1)", flush=True)
-                            continue
                         except editor.ImageUploadTimeout:
                             if page.is_closed() or not browser.is_connected():
                                 raise
@@ -168,8 +155,6 @@ def main() -> int:
                             require_chrome_auth(context)
                         with editor.draft_stage("임시저장 직전 링크 카드 검증"):
                             editor.verify_link_cards(frame, inserted_urls, draft=True)
-                        if omitted_link_keys:
-                            print(f"진단: 실패한 링크와 문구 제외 - {len(omitted_link_keys)}건", flush=True)
                         with editor.draft_stage("중복 저장 방지 기록 생성"):
                             with open(journal, "x", encoding="utf-8") as marker:
                                 marker.write("save outcome uncertain\n")
@@ -188,6 +173,13 @@ def main() -> int:
                         Path(journal).unlink()
                 print("진행 상황: 임시저장 완료 — 최종 발행은 네이버에서 직접 진행하세요.", flush=True)
                 saved = True
+                # Park only confirmed drafts, while still holding the profile lock.
+                try:
+                    if not page.is_closed():
+                        page.goto(recovery_tab_url, timeout=5000)
+                        print("진단: 다음 글을 위해 작성 탭을 열어 둡니다.", flush=True)
+                except Exception as exc:
+                    print(f"진단: 작성 탭 대기 전환 실패 ({type(exc).__name__}), 탭 유지", flush=True)
                 return 0
         except (
             naver_login.LoginFailedError,
@@ -202,14 +194,6 @@ def main() -> int:
             print(f"에러: 네이버 임시저장 처리 중 예외 발생 ({type(exc).__name__})", file=sys.stderr, flush=True)
             report_editor_state()
             return naver_login.RC_SAVE_UNKNOWN if Path(journal).exists() else 1
-        finally:
-            if saved:
-                for written_page in [page, *link_retry_pages]:
-                    try:
-                        if not written_page.is_closed():
-                            written_page.close()
-                    except Exception as exc:
-                        print(f"진단: 임시저장 완료 후 작성 탭 정리 오류 ({type(exc).__name__})", flush=True)
 
 
 if __name__ == "__main__":

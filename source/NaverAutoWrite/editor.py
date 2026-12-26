@@ -31,6 +31,7 @@ OPTIONAL_POPUP_SELECTORS = (".se-popup-button-cancel", ".se-help-panel-close-but
 POPUP_CHECK_TIMEOUT_MS = 3_000
 TITLE_SECTION_SELECTOR = ".se-section-documentTitle:visible"
 EDITOR_CONTROL_TIMEOUT_MS = 10_000
+EDITOR_OPEN_MAX_ATTEMPTS = 3
 TYPE_DELAY_MS = 30
 BODY_TEXT_TYPE_DELAY_MS = 1
 # 소제목 입력 직후 안전 대기(ms). image_uploader.UPLOAD_SAFETY_DELAY_MS와 같은 이유 —
@@ -83,7 +84,10 @@ _TRAILING_URL_PUNCTUATION = ".,)]>\"'"
 LINK_STYLE_TIMEOUT_MS = 5_000
 # 네이버 링크 미리보기(OG) 조회는 외부 네트워크 요청이라 일시적으로 실패할 수 있어
 # 돋보기(검색) 버튼을 최대 이 횟수만큼 다시 눌러본다(_apply_link 참조).
-LINK_SEARCH_RETRY_COUNT = 3
+LINK_SEARCH_RETRY_COUNT = 2
+LINK_PREVIEW_ERROR_TEXT = "링크 정보를 불러오는 데 실패했습니다"
+_AFFILIATE_DISCLOSURE = re.compile(r"일정액의 수수료를 제공받을 수 있습니다|여행 커넥트 활동의 일환")
+_AFFILIATE_DOMAINS = {"naver.me", "link.coupang.com", "naver.link"}
 # 실측 DOM(사용자 제공): 링크 버튼은 documentToolbar의 oglink 버튼이고, 클릭하면 뜨는
 # 팝업의 URL 입력창은 input.se-popup-oglink-input, 확인 버튼은
 # button.se-popup-button-confirm이다. 라이브 디버깅으로 확인한 사실: 확인 버튼은
@@ -169,10 +173,10 @@ class EditorError(Exception):
 
 
 class LinkInsertionError(EditorError):
-    def __init__(self, number: int, url: str):
+    def __init__(self, number: int, *, required: bool = False):
         self.number = number
-        self.source_key = source_link_key(url)
-        super().__init__(f'링크 {number}번 삽입을 확인하지 못했습니다.')
+        kind = '필수 제휴 링크' if required else '링크'
+        super().__init__(f'{kind} {number}번 처리 결과를 확인하지 못했습니다. 작성 탭을 확인하세요.')
 
 
 class ImageUploadTimeout(EditorError):
@@ -646,50 +650,57 @@ def _dismiss_draft_recovery_popup(frame: Any) -> None:
 
 
 def open_editor(page: Any, blog_id: str) -> Any:
-    """글쓰기 페이지로 이동해 #mainFrame으로 전환하고 팝업/헬프패널을 정리한다.
+    """Open and verify a blank editor before entering any draft content."""
+    write_url = (WRITE_URL_TEMPLATE.format(blog_id=blog_id) if blog_id
+                 else "https://blog.naver.com/MyBlog.naver?Redirect=Write&")
 
-    (F003) blog.naver.com/{blog_id}?Redirect=Write& 이동 및 #mainFrame 전환.
-    (F012) "작성 중인 글이 있습니다" 팝업은 취소로 닫고(새 글쓰기 진행),
-    .se-popup-button-cancel, .se-help-panel-close-button 존재 시에만 클릭.
-    """
-    if blog_id:
-        page.goto(WRITE_URL_TEMPLATE.format(blog_id=blog_id))
-    else:
-        # Naver resolves MyBlog.naver to the signed-in user's blog.
-        page.goto("https://blog.naver.com/MyBlog.naver?Redirect=Write&")
-        parsed = urlparse(page.url)
-        if parsed.scheme != "https" or parsed.hostname != "blog.naver.com":
-            raise EditorError("로그인한 사용자의 블로그를 확인하지 못했습니다.")
-
-    try:
-        page.wait_for_selector("#mainFrame", timeout=DEFAULT_TIMEOUT_MS)
-    except Exception as exc:
-        raise EditorError("글쓰기 에디터의 #mainFrame을 찾을 수 없습니다.") from exc
-
-    frame = page.frame_locator("#mainFrame")
-
-    def clear_popups():
+    def clear_popups(frame):
         _dismiss_draft_recovery_popup(frame)
         _dismiss_optional_popups(frame)
 
-    stage = "제목 영역 조작 대기"
-    try:
-        clear_popups()
-        title = frame.locator(TITLE_SECTION_SELECTOR)
+    for attempt in range(1, EDITOR_OPEN_MAX_ATTEMPTS + 1):
+        progress = f"{attempt}/{EDITOR_OPEN_MAX_ATTEMPTS}"
+        print(f"진단: 글쓰기 화면 열기 - 시도={progress}", flush=True)
+        stage = "글쓰기 페이지 이동"
         try:
-            title.click(trial=True, timeout=POPUP_CHECK_TIMEOUT_MS)
-        except PlaywrightTimeoutError:
-            # The editor can show its recovery or help popup after the iframe loads.
-            clear_popups()
-            title.click(trial=True, timeout=EDITOR_CONTROL_TIMEOUT_MS)
-        stage = "본문 영역 표시 대기"
-        frame.locator(".se-section-text:visible").first.wait_for(
-            state="visible", timeout=EDITOR_CONTROL_TIMEOUT_MS,
-        )
-    except PlaywrightError as exc:
-        print(f"진단: 에디터 준비 실패 - 단계={stage}, {_editor_error_detail(exc)}", flush=True)
-        raise EditorError(f"글쓰기 에디터가 준비되지 않았습니다 ({stage}).") from exc
-    return frame
+            page.goto(write_url)
+            if not blog_id:
+                # Naver resolves MyBlog.naver to the signed-in user's blog.
+                parsed = urlparse(page.url)
+                if parsed.scheme != "https" or parsed.hostname != "blog.naver.com":
+                    raise EditorError("로그인한 사용자의 블로그를 확인하지 못했습니다.")
+
+            stage = "글쓰기 프레임 표시 대기"
+            page.wait_for_selector("#mainFrame", timeout=DEFAULT_TIMEOUT_MS)
+            frame = page.frame_locator("#mainFrame")
+
+            stage = "초기 팝업 확인"
+            clear_popups(frame)
+            stage = "제목 영역 조작 대기"
+            title = frame.locator(TITLE_SECTION_SELECTOR)
+            try:
+                title.click(trial=True, timeout=POPUP_CHECK_TIMEOUT_MS)
+            except PlaywrightTimeoutError:
+                # The editor can show its recovery or help popup after the iframe loads.
+                stage = "지연 팝업 확인"
+                clear_popups(frame)
+                stage = "제목 영역 조작 대기"
+                title.click(trial=True, timeout=EDITOR_CONTROL_TIMEOUT_MS)
+
+            stage = "본문 영역 표시 대기"
+            frame.locator(".se-section-text:visible").first.wait_for(
+                state="visible", timeout=EDITOR_CONTROL_TIMEOUT_MS,
+            )
+        except PlaywrightError as exc:
+            print(f"진단: 에디터 준비 실패 - 시도={progress}, 단계={stage}, "
+                  f"{_editor_error_detail(exc)}", flush=True)
+            if (isinstance(exc, PlaywrightTimeoutError)
+                    and attempt < EDITOR_OPEN_MAX_ATTEMPTS and not page.is_closed()):
+                continue
+            raise EditorError(f"글쓰기 에디터가 준비되지 않았습니다 ({stage}, 시도 {progress}).") from exc
+
+        print(f"진단: 에디터 준비 완료 - 시도={progress}", flush=True)
+        return frame
 
 
 def input_title(frame: Any, title: str) -> None:
@@ -797,8 +808,7 @@ def _attach_body_image(frame: Any, image_path: str, block: int, failures: dict[i
 
 
 def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
-               image_failures: dict[int, int] | None = None,
-               omitted_link_keys: set[str] | None = None) -> list[str]:
+               image_failures: dict[int, int] | None = None) -> list[str]:
     """.se-section-text에 본문을 줄 단위 지연 타이핑한다 (F006).
 
     본문 줄이 로컬 이미지 참조 경로를 포함하면 image_uploader.upload_image를
@@ -846,13 +856,14 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
         image_failures = {}
 
     # running_text는 DOM 검색과 같은 순서로 일반 본문 문단만 기록한다.
-    link_requests: list[tuple[str, int, str]] = []
+    link_requests: list[tuple[int, str, str, bool]] = []
     seen_link_urls = set()
     emphasized: set[str] = set()
     verified = 0
     running_text = ""
 
     body_lines = deduplicate_source_links("\n".join(parsed.body_lines)).splitlines()
+    affiliate_draft = any(_AFFILIATE_DISCLOSURE.search(line) for line in body_lines)
     for block_number, block in enumerate(split_body_blocks(body_lines), start=1):
         if isinstance(block, MarkdownTable):
             with _body_step(f'블록 {block_number} 표 삽입'):
@@ -862,7 +873,6 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
         stripped = line.strip()
         if stripped == "":
             continue
-
         matched_path = None
         if local_image_paths and "![" in line:
             matched_path = next(
@@ -910,7 +920,8 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
                 line,
             )
             line = re.sub(r'^\s*[-*+]\s+(?=\[[^\]]+\]\(https?://|https?://)', '', line)
-            for segment in _split_line_by_links(line):
+            segments = _split_line_by_links(line)
+            for segment in segments:
                 if segment[0] == "text":
                     content = segment[1]
                     if content.strip() == "":
@@ -922,8 +933,7 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
                 else:
                     _, anchor, url = segment
                     url_key = source_link_key(url)
-                    if omitted_link_keys and url_key in omitted_link_keys:
-                        continue
+                    link_text = anchor
                     with _body_step(f'블록 {block_number} 링크 문구 입력'):
                         _current_text_section(frame).type(anchor, delay=TYPE_DELAY_MS)
                         # OG insertion replaces its paragraph. Keep the source title above it.
@@ -933,7 +943,10 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
                             anchor = "바로가기"
                             _current_text_section(frame).type(anchor, delay=TYPE_DELAY_MS)
                     if url_key not in seen_link_urls:
-                        link_requests.append((anchor, _count_prior_occurrences(running_text, anchor, len(running_text)), url))
+                        required = (affiliate_draft or _link_url_key(url).partition("://")[2].partition("/")[0] in _AFFILIATE_DOMAINS
+                                    or "제휴 링크" in segment[1])
+                        occurrence = _count_prior_occurrences(running_text, anchor, len(running_text))
+                        link_requests.append((occurrence, url, link_text, required))
                         seen_link_urls.add(url_key)
                     running_text += anchor
                 with _body_step(f'블록 {block_number} 문단 줄바꿈'):
@@ -943,11 +956,21 @@ def input_body(frame: Any, parsed: ParsedMarkdown, base_dir: Path, *,
     print(f"진단: 핵심어 강조 검증 {verified}/{len(emphasized)}건", flush=True)
     # 링크 카드 변환은 뒤부터 진행해 앞에 남은 링크 문구의 순번을 보존한다.
     inserted_urls = []
+    removed_links = 0
     for link_number in range(len(link_requests), 0, -1):
-        anchor_text, occurrence_index, url = link_requests[link_number - 1]
-        if not _apply_link(frame, anchor_text, occurrence_index, url, link_number=link_number):
-            raise LinkInsertionError(link_number, url)
-        inserted_urls.append(url)
+        occurrence, url, link_text, required = link_requests[link_number - 1]
+        result = _apply_link(frame, "바로가기", occurrence, url, link_number=link_number)
+        if result is True:
+            inserted_urls.append(url)
+            continue
+        if result is False or required:
+            raise LinkInsertionError(link_number, required=required)
+        if not _remove_failed_link(frame, occurrence, link_text, link_number=link_number):
+            print(f"경고: 링크 {link_number}번 문구가 남아 있을 수 있습니다. 작성을 계속합니다.", flush=True)
+            continue
+        removed_links += 1
+    if removed_links:
+        print(f"진단: 실패한 링크와 문구 제외 - {removed_links}건", flush=True)
     return inserted_urls
 
 
@@ -1027,12 +1050,15 @@ def _select_text_occurrence(frame: Any, phrase: str, occurrence_index: int) -> b
 
     링크 카드 전용이다.
     """
-    page = frame.owner.page
     rect = _find_text_occurrence(frame, phrase, occurrence_index, scroll=True)
     if rect is None:
         return False
+    return _drag_text_range(frame, rect)
 
+
+def _drag_text_range(frame: Any, rect: dict) -> bool:
     iframe = frame.owner
+    page = iframe.page
     mainframe_box = iframe.bounding_box()
     if mainframe_box is None:
         return False
@@ -1049,6 +1075,116 @@ def _select_text_occurrence(frame: Any, phrase: str, occurrence_index: int) -> b
     page.mouse.down()
     page.mouse.move(end_x, end_y, steps=6)
     page.mouse.up()
+    return True
+
+
+_LINK_CLEANUP_PARAGRAPHS_JS = r"""
+    const normalize = text => text.replaceAll('\u00a0', ' ').replace(/[\u200b\ufeff]/g, '');
+    const paragraphs = Array.from(document.querySelectorAll('.se-section-text .se-text-paragraph'))
+        .filter(paragraph => paragraph.getClientRects().length > 0);
+    const texts = paragraphs.map(paragraph => normalize(paragraph.textContent));
+"""
+
+_LINK_CLEANUP_TARGET_JS = "(body, [occurrence, linkText, verifySelection]) => {" + _LINK_CLEANUP_PARAGRAPHS_JS + r"""
+    const label = '바로가기';
+    let count = 0;
+    const end = texts.findIndex(text => {
+        for (let start = text.indexOf(label); start !== -1; start = text.indexOf(label, start + 1)) {
+            if (count++ === occurrence) return true;
+        }
+        return false;
+    });
+    if (end < 1 || texts[end] !== label) return null;
+    const start = end - 1;
+    const first = paragraphs[start];
+    const last = paragraphs[end];
+    if (texts[start] !== normalize(linkText) || first.nextElementSibling !== last) return null;
+
+    const expected = texts.filter((text, index) => (index < start || index > end) && text.trim());
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(last, last.childNodes.length);
+    if (verifySelection === 'select' && first.isContentEditable && last.isContentEditable) {
+        let host = first;
+        while (host.parentElement?.isContentEditable) host = host.parentElement;
+        if (!host.contains(last)) return null;
+        host.focus();
+        document.getSelection().removeAllRanges();
+        document.getSelection().addRange(range);
+    }
+    if (verifySelection) {
+        const selection = document.getSelection();
+        if (!selection || selection.rangeCount !== 1 || selection.isCollapsed) return null;
+        const selected = selection.getRangeAt(0);
+        if (!first.contains(selected.startContainer) || !last.contains(selected.endContainer)) return null;
+        const prefix = range.cloneRange();
+        prefix.setEnd(selected.startContainer, selected.startOffset);
+        const suffix = range.cloneRange();
+        suffix.setStart(selected.endContainer, selected.endOffset);
+        if (normalize(prefix.toString()) || normalize(suffix.toString())) return null;
+
+        // SmartEditor may route keyboard input through its shared input iframe.
+        const active = document.activeElement;
+        const editorFocused = active?.isContentEditable && active.contains(first) && active.contains(last);
+        const bufferFocused = active?.tagName === 'IFRAME' && /^input_buffer[0-9]+$/.test(active.id)
+            && active.contentDocument?.activeElement?.isContentEditable;
+        return editorFocused || bufferFocused ? expected : null;
+    }
+
+    first.scrollIntoView({behavior: 'instant', block: 'center', inline: 'nearest'});
+    const textRects = paragraph => {
+        const textRange = document.createRange();
+        textRange.selectNodeContents(paragraph);
+        return Array.from(textRange.getClientRects()).filter(rect => rect.width > 0);
+    };
+    const from = textRects(first)[0];
+    const to = textRects(last).at(-1);
+    return from && to ? {
+        expected, startX: from.left, startY: from.top + from.height / 2,
+        endX: to.right, endY: to.top + to.height / 2
+    } : null;
+}"""
+
+
+def _remove_failed_link(frame: Any, occurrence: int, link_text: str, *, link_number: int) -> bool:
+    """Verify the link text and shortcut before sending a single native deletion."""
+    stage = '삭제 대상 식별'
+    body = frame.locator("body")
+    try:
+        target = body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, False])
+        if target is None:
+            raise EditorError('링크 문구와 바로가기의 위치를 확인하지 못했습니다.')
+        stage = '문단 선택 확인'
+        if (not _drag_text_range(frame, target)
+                or body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, True]) != target["expected"]):
+            # 문단 경계에서 드래그가 빗나가면 글자 안쪽에서 다시 선택한다.
+            retry = body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, False])
+            if not retry or retry["expected"] != target["expected"]:
+                raise EditorError('삭제 대상이 변경되었습니다.')
+            retry["startX"] += 2
+            retry["endX"] -= 2
+            _drag_text_range(frame, retry)
+            if (body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, True]) != target["expected"]
+                    and body.evaluate(_LINK_CLEANUP_TARGET_JS, [occurrence, link_text, "select"]) != target["expected"]):
+                raise EditorError('삭제할 문단 전체가 선택됐는지 확인하지 못했습니다.')
+        stage = '삭제 키 입력'
+        page = frame.owner.page
+        page.keyboard.press("Backspace")
+        stage = '삭제 결과 확인'
+        deadline = monotonic() + 0.5
+        while True:
+            actual = body.evaluate("() => {" + _LINK_CLEANUP_PARAGRAPHS_JS
+                                   + "return texts.filter(text => text.trim());}")
+            if actual == target["expected"]:
+                break
+            if monotonic() >= deadline:
+                raise EditorError('삭제 후 나머지 문단의 내용을 확인하지 못했습니다.')
+            page.wait_for_timeout(50)
+    except (EditorError, PlaywrightError) as exc:
+        print(f'진단: 링크 문단 정리 실패 - 번호={link_number}, 단계={stage}, '
+              f'{_editor_error_detail(exc)}', flush=True)
+        return False
+    print(f'진단: 링크 문단 정리 완료 - 번호={link_number}', flush=True)
     return True
 
 
@@ -1362,7 +1498,7 @@ def verify_link_cards(frame: Any, inserted_urls: list[str], *, draft: bool = Fal
     raise EditorError(f'링크 카드의 주소 또는 개수가 예상과 달라 {action}을 중단했습니다. {summary} 작성 탭을 확인하세요.')
 
 
-def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *, link_number: int = 1) -> bool:
+def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *, link_number: int = 1) -> bool | None:
     """제목 다음 문단의 임시 문구를 등장 순번으로 찾아 미리보기 카드로 바꾼다.
 
     input_body가 본문 전체 타이핑을 다 끝낸 뒤에만 이 함수를 호출한다(이유는
@@ -1380,8 +1516,8 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
     실패 시(예: url이 OG 메타데이터를 못 불러오는 경우 — 실측 확인, "링크 정보를
     불러오는 데 실패했습니다" 토스트가 뜨고 확인 버튼이 계속 비활성 상태로 남음)
     돋보기(검색)를 최대 LINK_SEARCH_RETRY_COUNT번까지 다시 눌러 재시도한다 —
-    일시적인 네트워크 지연/오류일 수 있어서다. 카드 삽입을 확인하지 못하면
-    팝업 닫기를 시도하고 실패를 반환한다. 호출자는 새 에디터에서 복구한다.
+    응답 지연에만 다시 요청한다. 팝업이 닫혔고 카드 삽입을 요청한 적이 없으면
+    None을 반환한다. 결과를 확정할 수 없는 실패는 False를 반환한다.
     """
     try:
         domain = urlparse(url).hostname or '확인 불가'
@@ -1391,6 +1527,9 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
     attempt = 0
     stage = '링크 문구 선택'
     url_input = frame.locator(LINK_URL_INPUT_SELECTOR)
+    preview_error = frame.get_by_text(LINK_PREVIEW_ERROR_TEXT, exact=False).first
+    preview_failed = False
+    submission_started = False
     try:
         if not _select_text_occurrence(frame, anchor_text, occurrence_index):
             raise EditorError('선택할 링크 문구를 찾지 못했습니다.')
@@ -1407,9 +1546,17 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
                 stage = '미리보기 요청'
                 frame.locator(LINK_SEARCH_BUTTON_SELECTOR).click(timeout=LINK_STYLE_TIMEOUT_MS)
                 stage = '미리보기 응답 대기'
+                if preview_error.is_visible() and not confirm.is_visible():
+                    preview_failed = True
+                    raise EditorError("미리보기 정보를 불러오지 못했습니다.")
                 confirm.wait_for(state='visible', timeout=LINK_STYLE_TIMEOUT_MS * 2)
                 break
             except PlaywrightTimeoutError as exc:
+                if stage == '미리보기 응답 대기' and (
+                    preview_error.is_visible() or attempt == LINK_SEARCH_RETRY_COUNT
+                ):
+                    preview_failed = True
+                    raise
                 if attempt == LINK_SEARCH_RETRY_COUNT:
                     raise
                 print(f'진단: 링크 미리보기 재시도 - 번호={link_number}, 도메인={domain}, 단계={stage}, '
@@ -1428,6 +1575,7 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
         if url_input.input_value(timeout=LINK_STYLE_TIMEOUT_MS) != url:
             raise EditorError('카드 삽입 전에 링크 입력값이 변경되었습니다.')
         stage = '카드 삽입 확인 버튼 클릭'
+        submission_started = True
         try:
             confirm.click(timeout=LINK_STYLE_TIMEOUT_MS)
         except PlaywrightTimeoutError:
@@ -1441,14 +1589,30 @@ def _apply_link(frame: Any, anchor_text: str, occurrence_index: int, url: str, *
         new_card.wait_for(state='visible', timeout=LINK_STYLE_TIMEOUT_MS)
         return True
     except (PlaywrightError, EditorError) as exc:
-        print(f'진단: 링크 미적용 또는 결과 불명 - 번호={link_number}, 도메인={domain}, 단계={stage}, '
+        if preview_failed:
+            diagnosis = '링크 미리보기 실패'
+        elif submission_started:
+            diagnosis = '링크 미적용 또는 결과 불명'
+        else:
+            diagnosis = '링크 삽입 요청 전 실패'
+        print(f'진단: {diagnosis} - 번호={link_number}, 도메인={domain}, 단계={stage}, '
               f'미리보기 시도={attempt}/{LINK_SEARCH_RETRY_COUNT}, 경과={monotonic() - started:.2f}초, '
               f'{_editor_error_detail(exc)}', flush=True)
         try:
+            close_button = frame.locator(LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible')
             if url_input.is_visible():
-                frame.locator(LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible').click(timeout=POPUP_CHECK_TIMEOUT_MS)
-                url_input.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
-                print(f'진단: 링크 팝업 정리 완료 - 번호={link_number}', flush=True)
+                print(f'진단: 링크 팝업 닫기 요청 - 번호={link_number}', flush=True)
+                try:
+                    close_button.click(timeout=POPUP_CHECK_TIMEOUT_MS)
+                except PlaywrightTimeoutError as close_error:
+                    # The click may have closed the popup before Playwright returned.
+                    print(f'진단: 링크 팝업 닫기 조작 시간 초과 - 번호={link_number}, '
+                          f'{_editor_error_detail(close_error)}', flush=True)
+            url_input.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
+            close_button.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
+            print(f'진단: 링크 팝업 닫힘 확인 - 번호={link_number}', flush=True)
+            if not submission_started:
+                return None
         except PlaywrightError as cleanup_error:
             print(f'진단: 링크 팝업 정리 실패 - 번호={link_number}, {_editor_error_detail(cleanup_error)}', flush=True)
         return False

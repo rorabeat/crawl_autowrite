@@ -14,6 +14,7 @@ from typing import Callable
 import config
 import pipeline
 import subprocess_runner
+from source.keyword.credentials import crawler_environment
 
 from .agents import write_run_agents
 from .profile import SourceProfile
@@ -82,7 +83,9 @@ def run_style_pipeline(
         args = [config.DEFAULT_INTERPRETER_CONFIG["crawler"], str(Path(__file__).parent / "crawl_worker.py"),
                 "--crawler-dir", str(config.CRAWLER_DIR.resolve()), "--keyword", context.keyword,
                 "--count", str(context.crawl_count), "--work-dir", str(work_dir)]
-        rc = subprocess_runner.run(args, cwd=config.CRAWLER_DIR, timeout=600, cancel_event=cancel_event)
+        rc = subprocess_runner.run(
+            args, cwd=config.CRAWLER_DIR, env=crawler_environment(), timeout=600, cancel_event=cancel_event,
+        )
         if _canceled(cancel_event) or rc == subprocess_runner.CANCELED_RC:
             mark("crawl", "canceled")
             finish_unset("canceled")

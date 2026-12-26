@@ -81,7 +81,9 @@ import shopping_ui
 from GetImage import image_search
 from image_input import ImageDropList, ImagePromptCombo, populate_image_prompt_combo
 from pipeline import PipelineContext, TaskItem
+from source.keyword.analysis import normalize
 from source.ui.blog_style_ui import BlogStylePage
+from source.ui.keyword_ui import KeywordPage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname).1s %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
@@ -1038,10 +1040,14 @@ class TaskEditDialog(QDialog):
     흐름이라 이번 범위에서는 뺐다(태스크로 만든 작업은 항상 새 작업 폴더로 실행됨).
     """
 
-    def __init__(self, task: TaskItem | None = None, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, task: TaskItem | None = None, parent: QWidget | None = None, *,
+        keywords: list[str] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("일반 태스크 편집" if task is not None else "새 일반 태스크")
         self._task_id = task.task_id if task is not None else pipeline.new_task_id()
+        self._fixed_keywords = keywords
 
         self.label_edit = QLineEdit(task.label if task is not None else "")
         self.label_edit.setPlaceholderText("태스크 이름(비우면 키워드로 자동 표시)")
@@ -1217,7 +1223,9 @@ class TaskEditDialog(QDialog):
 
         button_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         if task is None:
-            button_box.button(QDialogButtonBox.StandardButton.Ok).setText("생성하기")
+            button_box.button(QDialogButtonBox.StandardButton.Ok).setText(
+                "대기열에 추가" if keywords is not None else "생성하기"
+            )
         button_box.accepted.connect(self._on_accept)
         button_box.rejected.connect(self.reject)
 
@@ -1225,9 +1233,11 @@ class TaskEditDialog(QDialog):
         mode_hint = QLabel("이미지 수와 작성 지침을 직접 설정하는 일반 작업입니다.\n첫 글 분석으로 자동 설정하려면 ‘스타일 분석 멀티작업’ 탭을 이용하세요.")
         mode_hint.setWordWrap(True)
         layout.addWidget(mode_hint)
-        layout.addWidget(QLabel("태스크 이름"))
+        label_heading = QLabel("태스크 이름")
+        keyword_heading = QLabel("키워드")
+        layout.addWidget(label_heading)
         layout.addWidget(self.label_edit)
-        layout.addWidget(QLabel("키워드"))
+        layout.addWidget(keyword_heading)
         layout.addWidget(self.keyword_edit)
         layout.addWidget(self.bulk_mode_checkbox)
         layout.addWidget(self.bulk_keyword_edit)
@@ -1251,6 +1261,20 @@ class TaskEditDialog(QDialog):
         layout.addWidget(self.image_drop_list)
         layout.addWidget(button_box)
         self.resize(480, 620)
+        if keywords is not None:
+            self.setWindowTitle("키워드 글쓰기 설정")
+            mode_hint.setText(
+                "아래 키워드를 표의 표시 순서대로 대기열에 추가합니다. "
+                "유휴 상태에서는 ‘대기 작업 시작’을 눌러 실행할 수 있습니다. "
+                "진행 중인 대기열에서는 다음 순번에 자동으로 실행될 수 있습니다."
+            )
+            keyword_heading.setText(f"선택 키워드 {len(keywords)}개")
+            self.bulk_mode_checkbox.setChecked(True)
+            self.bulk_mode_checkbox.hide()
+            label_heading.hide()
+            self.label_edit.hide()
+            self.bulk_keyword_edit.setPlainText("\n".join(keywords))
+            self.bulk_keyword_edit.setReadOnly(True)
 
     def _on_bulk_mode_toggled(self, checked: bool) -> None:
         self.keyword_edit.setVisible(not checked)
@@ -1313,6 +1337,8 @@ class TaskEditDialog(QDialog):
         self.search_status_label.setText(f"이미지 검색: {len(saved_paths)}장 추가됨")
 
     def _bulk_keywords(self) -> list[str]:
+        if self._fixed_keywords is not None:
+            return self._fixed_keywords
         seen: set[str] = set()
         keywords: list[str] = []
         for line in self.bulk_keyword_edit.toPlainText().splitlines():
@@ -1329,7 +1355,7 @@ class TaskEditDialog(QDialog):
             if not keywords:
                 QMessageBox.warning(self, "태스크 편집", "키워드를 한 줄에 하나씩 입력해주세요.")
                 return
-            if len(keywords) > 50:
+            if len(keywords) > 50 and self._fixed_keywords is None:
                 reply = QMessageBox.question(
                     self,
                     "태스크 편집",
@@ -2210,7 +2236,9 @@ class PipelineWorker(QThread):
         def report_step(name: str, status: str) -> None:
             # Style runs validate their final root-level Markdown before publish.
             if self.context.workflow_kind == "style" and name == "publish" and status == "running" and self.context.work_dir:
-                candidates = [p for p in Path(self.context.work_dir).glob('*.md') if p.name.lower() != 'agents.md']
+                work_dir = Path(self.context.work_dir)
+                candidates = [path for path in work_dir.glob('*.md')
+                              if pipeline.is_draft_path(path, work_dir) and path.is_file()]
                 if len(candidates) == 1:
                     try:
                         pipeline.save_resume_checkpoint(self.context, candidates[0])
@@ -2475,14 +2503,16 @@ class JobQueueManager(QObject):
     def enqueue(self, context: PipelineContext, label: str, auto_start: bool = True) -> QueuedJob:
         """대기열에 작업을 추가한다.
 
-        auto_start=False는 앱 시작 시 restore()가 이전 대기열을 복원할 때만 쓴다 —
-        복원된 작업은 사용자가 "멀티 작업" 탭에서 시작 버튼을 눌러야 실행되고,
-        UI 조작(대기열에 추가 등)으로 새로 들어온 작업은 그대로 즉시 실행된다.
+        auto_start=False는 유휴 대기열에 등록만 할 때 사용한다.
         """
         job = QueuedJob(job_id=self._next_id, label=label, context=context)
-        self._next_id += 1
         self._pending.append(job)
-        self._persist()
+        try:
+            self._persist()
+        except Exception:
+            self._pending.pop()
+            raise
+        self._next_id += 1
         self.changed.emit()
         if auto_start:
             self._start_next_if_idle()
@@ -3297,25 +3327,8 @@ class RunLogTab(QWidget):
             self.log_view.append(f"[이미지 결과] {note} ({error_path})")
 
     def _resolve_md_path_for_publish(self) -> Path | None:
-        """발행할 md를 찾는다. work_dir 최상위(run_generation의 기본 저장 위치)를 먼저
-        찾고, 없으면 output/ 하위(이전 실행 결과 호환)도 확인한다."""
-        if self.md_path is not None and self.md_path.exists():
-            return self.md_path
         assert self.work_dir is not None
-        md_files = sorted(
-            (path for path in self.work_dir.glob("*.md") if path.name.lower() != "agents.md"),
-            key=lambda path: path.stat().st_mtime, reverse=True,
-        )
-        if md_files:
-            return md_files[0]
-        output_dir_path = config.output_dir(self.work_dir)
-        if not output_dir_path.exists():
-            return None
-        md_files = sorted(
-            (path for path in output_dir_path.glob("*.md") if path.name.lower() != "agents.md"),
-            key=lambda path: path.stat().st_mtime, reverse=True,
-        )
-        return md_files[0] if md_files else None
+        return pipeline.find_publish_draft(self.work_dir, self.md_path)
 
     def _on_publish_only_clicked(self) -> None:
         if self._step_worker_busy():
@@ -4021,8 +4034,13 @@ class MainWindow(QMainWindow):
         self.input_tab.image_prompt_combo.currentIndexChanged.connect(self._sync_shopping_image_prompt)
         self.shopping_pages.image_prompt_combo.currentIndexChanged.connect(self._select_input_image_prompt)
         self.blog_style_page = BlogStylePage()
-        self._close_after_blog_style = False
-        self.blog_style_page.analysis_finished.connect(self._finish_close_after_blog_style)
+        self.keyword_page = KeywordPage(
+            config.QUEUE_STATE_JSON_PATH.parent / "data" / "keywords.db", self._enqueue_keywords
+        )
+        self._closing = False
+        self._close_timer = QTimer(self)
+        self._close_timer.setInterval(30)
+        self._close_timer.timeout.connect(self._finish_close_when_idle)
         self.blog_style_page.file_created.connect(self.agents_editor_tab.refresh_agents_files)
         self.blog_style_page.file_created.connect(self._refresh_writing_agents_choices)
         self.agents_editor_tab.file_created.connect(self._refresh_writing_agents_choices)
@@ -4038,8 +4056,13 @@ class MainWindow(QMainWindow):
         )
         monetization = QTreeWidgetItem(self.navigation, ["수익화 글쓰기"])
         shopping = QTreeWidgetItem(monetization, ["네이버 커넥트"])
+        keyword_analysis = QTreeWidgetItem(self.navigation, ["키워드 분석"])
+        keyword_discovery = QTreeWidgetItem(keyword_analysis, ["키워드 발굴"])
+        keyword_saved = QTreeWidgetItem(keyword_analysis, ["저장된 키워드"])
         settings = QTreeWidgetItem(self.navigation, ["설정"])
         blog_style = QTreeWidgetItem(self.navigation, ["블로그 스타일 분석"])
+        self.keyword_page.discovery_requested.connect(lambda: self.navigation.setCurrentItem(keyword_discovery))
+        self.keyword_page.progress_requested.connect(lambda: self.navigation.setCurrentItem(task_progress))
         self.navigation.expandAll()
         self.pages = QStackedWidget()
         self.pages.addWidget(self.basic_page)
@@ -4047,8 +4070,26 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.shopping_pages.settings_page)
         self.pages.addWidget(self.progress_page)
         self.pages.addWidget(self.blog_style_page)
+        self.pages.addWidget(self.keyword_page)
+
+        progress_sizes = self.progress_page.sizes()
+        keyword_status_sizes = None
 
         def navigate(item, _previous):
+            nonlocal progress_sizes, keyword_status_sizes
+            if item in (keyword_analysis, keyword_discovery, keyword_saved):
+                if self.log_panel.parentWidget() is self.progress_page:
+                    progress_sizes = self.progress_page.sizes()
+                    self.keyword_page.writing_panel.addWidget(self.log_panel)
+                    if keyword_status_sizes:
+                        self.keyword_page.writing_panel.setSizes(keyword_status_sizes)
+                self.keyword_page.set_saved_mode(item is keyword_saved)
+                self.pages.setCurrentWidget(self.keyword_page)
+                return
+            if self.log_panel.parentWidget() is self.keyword_page.writing_panel:
+                keyword_status_sizes = self.keyword_page.writing_panel.sizes()
+                self.progress_page.addWidget(self.log_panel)
+                self.progress_page.setSizes(progress_sizes)
             page = (self.shopping_pages.page if item in (monetization, shopping)
                     else self.shopping_pages.settings_page if item is settings
                     else self.progress_page if item is task_progress
@@ -4071,6 +4112,32 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(outer)
 
         logger.info("MainWindow 초기화 완료: %d개 탭 생성", self.tabs.count())
+
+    def _enqueue_keywords(self, keywords: list[str]) -> tuple[str, set[str]] | None:
+        dialog = TaskEditDialog(parent=self, keywords=keywords)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        default_account = pipeline.default_account_id()
+        existing = {
+            (normalize(job.context.keyword), job.context.account_id or default_account)
+            for job in self.job_queue.running_jobs() + self.job_queue.pending_jobs()
+        }
+        added = duplicates = 0
+        failed: set[str] = set()
+        for task in dialog.get_task_items():
+            key = normalize(task.keyword)
+            identity = (key, task.account_id or default_account)
+            if identity in existing:
+                duplicates += 1
+                continue
+            try:
+                self.job_queue.enqueue(task.to_pipeline_context(), task.label, auto_start=False)
+            except Exception:
+                failed.add(key)
+                continue
+            added += 1
+            existing.add(identity)
+        return f"대기열 추가 {added}건 · 중복 {duplicates}건 · 실패 {len(failed)}건", failed
 
     def _refresh_writing_agents_choices(self) -> None:
         _populate_agents_md_combo(self.input_tab.agents_md_combo, self.input_tab.agents_md_path)
@@ -4146,46 +4213,39 @@ class MainWindow(QMainWindow):
         else:
             self.log_panel.update_progress(name, status)
 
-    def _finish_close_after_blog_style(self) -> None:
-        if self._close_after_blog_style:
+    def _non_analysis_workers(self) -> list[QThread]:
+        workers = self.job_queue.active_workers()
+        workers.extend(worker for worker in (
+            self.run_log_tab.step_worker,
+            self.input_tab.prelogin_worker(),
+            self.shopping_pages.active_worker(),
+        ) if worker is not None and worker.isRunning())
+        return workers
+
+    def _finish_close_when_idle(self) -> None:
+        if (not self._non_analysis_workers()
+                and self.blog_style_page.active_worker() is None
+                and self.keyword_page.active_worker() is None
+                and not self.shopping_pages.keyword_settings.active_workers()):
+            self._close_timer.stop()
+            self.centralWidget().setEnabled(True)
             self.close()
 
     def closeEvent(self, event) -> None:
         """실행 중인 QThread가 모두 종료된 뒤 창을 닫는다."""
-        if self._close_after_blog_style:
-            if self.blog_style_page.active_worker() is not None:
-                event.ignore()
-                return
-            self._close_after_blog_style = False
-            self.centralWidget().setEnabled(True)
-        elif not self._prepare_close():
+        if self._close_timer.isActive():
             event.ignore()
             return
-
-        logging.getLogger().removeHandler(self._log_handler)
-        super().closeEvent(event)
-
-    def _prepare_close(self) -> bool:
-        running_workers: list[QThread] = []
-        running_workers.extend(self.job_queue.active_workers())
-        step_worker = self.run_log_tab.step_worker
-        if step_worker is not None and step_worker.isRunning():
-            running_workers.append(step_worker)
-        prelogin_worker = self.input_tab.prelogin_worker()
-        if prelogin_worker is not None and prelogin_worker.isRunning():
-            running_workers.append(prelogin_worker)
-
-        shopping_worker = self.shopping_pages.active_worker()
-        if shopping_worker is not None:
-            running_workers.append(shopping_worker)
-
-        blog_style_active = self.blog_style_page.active_worker() is not None
-        if running_workers or blog_style_active:
-            warnings = []
-            if running_workers:
-                warnings.append("진행 중인 작업을 중단합니다. 보존된 대기열은 작업 진행 현황에서 이어서 시작할 수 있습니다.")
-            if blog_style_active:
-                warnings.append("진행 중인 블로그 스타일 분석을 취소합니다.")
+        warnings = []
+        if self._non_analysis_workers():
+            warnings.append("진행 중인 작업을 중단합니다. 보존된 대기열은 작업 진행 현황에서 이어서 시작할 수 있습니다.")
+        if self.blog_style_page.active_worker() is not None:
+            warnings.append("진행 중인 블로그 스타일 분석을 취소합니다.")
+        if self.keyword_page.active_worker() is not None:
+            warnings.append("진행 중인 키워드 분석을 중지합니다.")
+        if self.shopping_pages.keyword_settings.active_workers():
+            warnings.append("진행 중인 키워드 API 연결 확인을 중지합니다.")
+        if not self._closing and warnings:
             reply = QMessageBox.question(
                 self,
                 "실행 중인 작업이 있습니다",
@@ -4194,31 +4254,32 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
-                return False
+                event.ignore()
+                return
             if not self.draft_review_tab.save_pending_edits():
-                return False
+                event.ignore()
+                return
+            self._closing = True
+            self.centralWidget().setEnabled(False)
+            self.job_queue._shutting_down = True
+            self.job_queue.cancel_current()
+            self.job_queue.cancel_review_workers()
+            self.shopping_pages.cancel()
+            for worker in (self.run_log_tab.step_worker, self.input_tab.prelogin_worker()):
+                if worker is not None and worker.isRunning():
+                    worker.cancel_event.set()
             self.blog_style_page.cancel_analysis()
-            if running_workers:
-                self.job_queue._shutting_down = True
-                self.job_queue.cancel_current()
-                self.job_queue.cancel_review_workers()
-                self.shopping_pages.cancel()
-                if step_worker is not None:
-                    step_worker.cancel_event.set()
-                if prelogin_worker is not None:
-                    prelogin_worker.cancel_event.set()
-            for worker in running_workers:
-                worker.wait()
-            if running_workers:
-                self.job_queue._persist()
-            if self.blog_style_page.active_worker() is not None:
-                self._close_after_blog_style = True
-                self.centralWidget().setEnabled(False)
-                return False
-        elif not self.draft_review_tab.save_pending_edits():
-            return False
+            self.keyword_page.cancel_analysis()
+            self.shopping_pages.keyword_settings.cancel_checks()
+            self._close_timer.start()
+            event.ignore()
+            return
+        if not self._closing and not self.draft_review_tab.save_pending_edits():
+            event.ignore()
+            return
 
-        return True
+        logging.getLogger().removeHandler(self._log_handler)
+        super().closeEvent(event)
 
     def _on_codex_auth_error(self, message: str) -> None:
         # codex exec 로그인 세션(refresh token) 만료 시 실패 원인이 로그에 묻혀 알아채기

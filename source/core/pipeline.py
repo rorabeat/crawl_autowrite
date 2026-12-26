@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 from time import monotonic
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 import uuid
 from weakref import WeakValueDictionary
 
@@ -38,6 +38,7 @@ from source.NaverAutoWrite.md_parser import deduplicate_source_links, extract_ma
 from PIL import Image
 from source.core.blog_style import BlogStyleCancelled, _PublicReader, _parse_public_url
 from source.core.codex_diagnostics import CodexDiagnostics
+from source.keyword.credentials import crawler_environment
 
 logger = logging.getLogger(__name__)
 _PUBLISH_RESULT_NAMES = {2: '인증 만료 — 로그인 버튼으로 직접 재로그인하세요.', 3: '인증 불명 또는 통신 오류', 4: '계정 불일치',
@@ -237,7 +238,7 @@ def save_resume_checkpoint(
         return
     root = Path(context.work_dir).resolve()
     draft = Path(md_path).resolve()
-    if not draft.is_file() or not draft.is_relative_to(root):
+    if not draft.is_file() or not is_draft_path(md_path, root):
         raise ValueError('복원할 초안의 위치를 확인할 수 없습니다.')
     if not isinstance(context.checkpoint_id, str) or not re.fullmatch(r'[0-9a-f]{32}', context.checkpoint_id):
         raise ValueError('작업 복원 식별자가 유효하지 않습니다.')
@@ -274,15 +275,16 @@ def _read_resume_checkpoint(context: PipelineContext, *, inspect_blocked: bool =
         data = json.loads((root / f'.resume-checkpoint-{context.checkpoint_id}.json').read_text(encoding='utf-8'))
         if not isinstance(data, dict):
             return None
-        draft = (root / data['draft']).resolve()
+        draft_path = root / data['draft']
+        draft = draft_path.resolve()
         if data.get('version') != 1 or data.get('workflow_kind') != context.workflow_kind:
             return None
-        if not draft.is_relative_to(root) or not draft.is_file():
+        if not draft.is_file() or not is_draft_path(draft_path, root):
             return None
         if draft_review_blocked(draft, root) and not (inspect_blocked and 'reimagined_images' in data):
             return None
         return root, draft, data
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -346,9 +348,38 @@ def draft_review_blocked(draft: Path, work_dir: Path) -> bool:
     return _draft_work_lock(work_dir).locked() or _draft_review_marker(Path(draft), Path(work_dir)).exists()
 
 
+def is_draft_path(path: Path, work_dir: Path) -> bool:
+    """Exclude instructions, handoffs, and temporary publishing files from draft selection."""
+    try:
+        relative = path.resolve().relative_to(work_dir.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    name = relative.name.lower()
+    return (not path.is_symlink() and relative.suffix.lower() == '.md'
+            and name not in {'agents.md', 'handoff.md'}
+            and not name.startswith('publish-optimized-')
+            and all(part.lower() != 'handoff' for part in relative.parts[:-1]))
+
+
+def find_publish_draft(work_dir: Path, draft: Path | None = None) -> Path | None:
+    """Use the known draft when available, then search the usual draft locations."""
+    if draft is not None and is_draft_path(draft, work_dir) and draft.is_file() and draft.stat().st_size:
+        return draft
+    output_dir = config.output_dir(work_dir)
+    output_post = output_dir / 'post.md'
+    for directory in (work_dir, output_dir):
+        candidates = [path for path in directory.glob('*.md')
+                      if is_draft_path(path, work_dir) and path.is_file() and path.stat().st_size]
+        if candidates:
+            return max(candidates, key=lambda path: (path == output_post, path.stat().st_mtime_ns, path.name))
+    return None
+
+
 def _markdown_snapshot(work_dir: Path) -> dict[Path, tuple[int, int, int]]:
     files = {}
     for path in work_dir.rglob("*.md"):
+        if not is_draft_path(path, work_dir) or not path.is_file():
+            continue
         stat = path.lstat()
         files[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     return files
@@ -820,7 +851,9 @@ def run_crawling(
     args = [config.DEFAULT_INTERPRETER_CONFIG["crawler"]] + config.build_crawler_args(
         context.keyword, count=context.crawl_count
     )
-    rc = subprocess_runner.run(args, cwd=crawler_dir, cancel_event=cancel_event, log_output=False)
+    rc = subprocess_runner.run(
+        args, cwd=crawler_dir, env=crawler_environment(), cancel_event=cancel_event, log_output=False,
+    )
 
     after = set(result_root.rglob("*.txt")) if result_root.exists() else set()
     new_files = sorted(after - before)
@@ -1335,7 +1368,9 @@ def _sync_agents_md_for_codex_discovery(work_dir: Path, content: str) -> None:
     sync_path.write_text(content, encoding="utf-8")
 
 
-def _ensure_attached_images_included(md_path: Path, image_paths: list[str]) -> int:
+def _ensure_attached_images_included(
+    md_path: Path, image_paths: list[str], images_dir: Path | None = None,
+) -> int:
     """실제 로컬 이미지 참조를 확인하고 빠진 첨부 이미지를 본문 끝에 추가한다."""
     if not image_paths or not md_path.exists():
         return 0
@@ -1348,13 +1383,13 @@ def _ensure_attached_images_included(md_path: Path, image_paths: list[str]) -> i
         if image.is_local and image.path
     }
     filenames = dict.fromkeys(Path(path).name for path in image_paths)
-    missing_filenames = [
-        name for name in filenames if base_dir / "images" / name not in present
-    ]
+    images_dir = images_dir.resolve() if images_dir is not None else base_dir / "images"
+    missing_filenames = [name for name in filenames if images_dir / name not in present]
     if not missing_filenames:
         return 0
 
-    lines = [f"![첨부 이미지](images/{quote(name, safe='')})" for name in missing_filenames]
+    relative_dir = Path(os.path.relpath(images_dir, base_dir)).as_posix()
+    lines = [f"![첨부 이미지]({relative_dir}/{quote(name, safe='')})" for name in missing_filenames]
     with md_path.open("a", encoding="utf-8") as f:
         f.write("\n\n" + "\n\n".join(lines) + "\n")
     return len(missing_filenames)
@@ -1510,6 +1545,33 @@ def _build_image_generation_prompt(
     )
     prompt = " ".join(prompt.split())
     return prompt + (f" 이미지 표현 지침(위의 개수·도구·저장 규칙에 맞춰 적용): {guidance}" if guidance else "")
+
+
+def _normalize_draft_image_paths(md_path: Path, work_dir: Path) -> None:
+    if md_path.parent == work_dir:
+        config.normalize_image_paths_in_md(md_path, work_dir)
+        return
+
+    def rewrite(match: re.Match) -> str:
+        target = match.group(2).strip()
+        if target.lower().startswith(('http://', 'https://', 'data:')):
+            return match.group(0)
+        path = Path(unquote(target))
+        source = md_path.parent / path
+        if not source.is_file() and path.parts and path.parts[0].lower() == 'images':
+            source = work_dir / path
+        if not source.is_file():
+            return match.group(0)
+        try:
+            relative = Path(os.path.relpath(source, md_path.parent)).as_posix()
+        except ValueError:
+            relative = source.resolve().as_posix()
+        return f'![{match.group(1)}]({quote(relative, safe="/:")})'
+
+    original = md_path.read_text(encoding="utf-8")
+    normalized = image_optimizer.IMAGE_REF.sub(rewrite, original)
+    if normalized != original:
+        md_path.write_text(normalized, encoding="utf-8")
 
 
 def _remove_missing_image_links(md_path: Path) -> list[str]:
@@ -1982,7 +2044,7 @@ def run_image_generation(
     md_filename: str | None = None
     if md_path is not None and md_path.exists():
         article_text = md_path.read_text(encoding="utf-8")
-        md_filename = md_path.name
+        md_filename = md_path.relative_to(work_dir).as_posix()
 
     prompt = _build_image_generation_prompt(context, article_text, md_filename, reference_manifest, reference_attachments)
     backend, model = config.parse_ai_model(context.ai_model)
@@ -2051,7 +2113,7 @@ def run_image_generation(
     # run_generation과 같은 이유로 형식이 어긋날 수 있음), 다시 한번 상대경로로
     # 정규화한다.
     if md_filename and md_path is not None and md_path.exists():
-        config.normalize_image_paths_in_md(md_path, work_dir)
+        _normalize_draft_image_paths(md_path, work_dir)
         _remove_missing_image_links(md_path)
 
     status = "success" if rc == 0 and result_paths else "failed"
@@ -2308,14 +2370,9 @@ def _generate_and_review(
 ) -> tuple[str, Path, list[Path]]:
     """codex exec를 실행해 각 글의 최상위 작업 폴더(work_dir)에 {제목}.md를 생성한다.
 
-    AGENTS.md 폴더 규칙이 output/ 하위가 아니라 work_dir 바로 아래에 저장하도록 지시하지만,
-    codex는 이 지시를 따르지 않고 output/ 밑이나 스스로 지은 제목의 파일명으로 쓰는 경우가
-    있어 work_dir/{safe_title(키워드)}.md가 정확히 존재하지 않을 수 있다. 이 경우 실행
-    전/후 work_dir 전체(하위 폴더 포함)의 *.md 스냅샷을 비교해 새로 생긴 md 파일을 채택하고
-    (실제 글 내용을 잃지 않도록), work_dir 최상위가 아닌 곳에 생겼으면 work_dir 최상위로
-    옮긴다. 새 md 파일도 없을 때만 --output-last-message 결과로 폴백한다(이 폴백은 codex의
-    완료 채팅 요약일 뿐 H1 제목이 없을 수 있다). last_message.txt 등 codex 부산물은
-    output/에 남긴다(최종 글 파일과 섞이지 않도록).
+    예상 경로에 쓰지 않은 경우 새로 작성하거나 갱신한 원고에서 찾는다. output/post.md가
+    있으면 우선 사용하고, 하위 폴더의 원고는 상대 이미지 경로를 유지하도록 그 위치에서 읽는다.
+    원고 파일이 없을 때는 현재 실행의 마지막 응답에 Markdown 제목과 본문이 있는지 확인한다.
 
     context.generate_images가 켜져 있으면 같은 codex exec 호출 안에서 이미지 생성·본문 삽입도
     함께 요청한다(사용자 요청, Task 017 — 이전에는 run_image_generation을 별도로 한 번 더
@@ -2331,6 +2388,11 @@ def _generate_and_review(
     md_path = work_dir / f"{title}.md"
     if cancel_event is not None and cancel_event.is_set():
         return "canceled", md_path, []
+    if not is_draft_path(md_path, work_dir):
+        reason = "원고 파일명에 사용할 수 없는 제목입니다. 키워드를 바꿔 주세요."
+        if on_error:
+            on_error(reason)
+        return "failed", md_path, []
 
     connect_links = _validated_connect_links(context.connect_affiliate_links)
     if connect_links and (md_path.exists() or md_path.is_symlink() or md_path.name.lower() == "agents.md"):
@@ -2363,7 +2425,7 @@ def _generate_and_review(
         context, blog_txt_paths, backend, reference_manifest, reference_attachments, agents_md=agents_md
     )
     last_message_path = output_dir_path / "last_message.txt"
-    if (connect_links or use_reimagined) and (last_message_path.exists() or last_message_path.is_symlink()):
+    if last_message_path.exists() or last_message_path.is_symlink():
         last_message_path = output_dir_path / f"last_message-{attempt_id}.txt"
 
     if context.generate_images:
@@ -2456,9 +2518,8 @@ def _generate_and_review(
         report(f"AI CLI 종료 코드 {rc}")
     try:
         after_markdown = _markdown_snapshot(work_dir)
-        new_md_files = sorted(after_markdown.keys() - before_markdown.keys())
         changed_drafts = [path for path, stamp in after_markdown.items()
-                          if path.name.lower() != "agents.md" and before_markdown.get(path) != stamp]
+                          if before_markdown.get(path) != stamp]
         for path in changed_drafts:
             _draft_review_marker(path, work_dir).touch()
         if windows_failure and not already_required_review and md_path not in changed_drafts:
@@ -2512,28 +2573,27 @@ def _generate_and_review(
 
     phase = "AI 글쓰기 결과 확인"
     try:
+        if not is_draft_path(md_path, work_dir):
+            raise ValueError("원고 파일 위치를 확인할 수 없습니다.")
         fresh_draft = md_path in changed_drafts
-        if not md_path.exists() or (use_reimagined and not fresh_draft):
-            if new_md_files:
-                found = new_md_files[0]
-                if connect_links and (found.is_symlink() or not found.resolve().is_relative_to(work_dir.resolve())):
-                    raise ValueError("제휴 초안 파일 위치를 확인할 수 없습니다.")
-                if found.parent != work_dir:
-                    dest = work_dir / found.name
-                    if use_reimagined and (dest.exists() or dest.is_symlink()):
-                        raise ValueError("새 초안과 기존 초안의 파일명이 같습니다.")
-                    if connect_links and (dest.exists() or dest.is_symlink()):
-                        dest = md_path
-                    _draft_review_marker(dest, work_dir).touch()
-                    shutil.copy2(found, dest)
-                    found = dest
+        if not fresh_draft or not md_path.stat().st_size:
+            output_post = output_dir_path / 'post.md'
+            found = next((path for path in sorted(changed_drafts, key=lambda path: (path != output_post, path))
+                          if after_markdown[path][0]), None)
+            if found is not None:
                 md_path = found
                 fresh_draft = True
-            elif last_message_path.exists() and not md_path.exists():
-                last_message = last_message_path.read_text(encoding="utf-8")
+            elif last_message_path.is_file() and not md_path.exists():
+                last_message = last_message_path.read_text(encoding="utf-8").strip()
                 report(f"Markdown 직접 생성 없음 · CLI 마지막 응답={len(last_message)}자")
-                md_path.write_text(last_message, encoding="utf-8")
-                fresh_draft = True
+                heading = re.match(r'#[ \t]+([^\n]+)\n\s*\S', last_message)
+                if cli_failure is None and heading and not re.fullmatch(
+                    r'작업 (?:인계|인수인계|기록)|인수인계|.+ 원고 인계', heading[1].strip(' *#')
+                ):
+                    md_path.write_text(last_message + '\n', encoding="utf-8")
+                    fresh_draft = True
+                elif not last_message and cli_failure is not None:
+                    md_path.touch()
             else:
                 report("Markdown 직접 생성 없음 · CLI 마지막 응답 파일 없음")
 
@@ -2589,7 +2649,7 @@ def _generate_and_review(
 
         has_draft = md_path.is_file() and md_path.stat().st_size > 0 and (fresh_draft or not use_reimagined)
         if has_draft:
-            config.normalize_image_paths_in_md(md_path, work_dir)
+            _normalize_draft_image_paths(md_path, work_dir)
             _remove_missing_image_links(md_path)
             markdown = md_path.read_text(encoding="utf-8")
             unique_sources = deduplicate_source_links(markdown)
@@ -2598,14 +2658,14 @@ def _generate_and_review(
 
         added_attached = 0
         if attachment_paths and md_path.exists():
-            added_attached = _ensure_attached_images_included(md_path, attachment_paths)
+            added_attached = _ensure_attached_images_included(md_path, attachment_paths, config.images_dir(work_dir))
             if added_attached:
                 logger.info(
                     "run_generation: 첨부 이미지 중 %d장이 본문에 없어 코드로 추가 삽입함", added_attached
                 )
 
         if md_path.exists() and (fresh_draft or not use_reimagined):
-            config.normalize_image_paths_in_md(md_path, work_dir)
+            _normalize_draft_image_paths(md_path, work_dir)
 
         draft_images = extract_markdown_images(md_path.read_text(encoding="utf-8")) if has_draft else []
         has_local_image = any(
@@ -2622,7 +2682,9 @@ def _generate_and_review(
             if fallback_status == "canceled":
                 return "canceled", md_path, []
         if has_draft and generated_image_paths and not use_reimagined:
-            _ensure_attached_images_included(md_path, [str(path) for path in generated_image_paths])
+            _ensure_attached_images_included(
+                md_path, [str(path) for path in generated_image_paths], config.images_dir(work_dir),
+            )
         images_missing = context.generate_images and not (generated_image_paths or has_local_image)
         if use_reimagined:
             retained = list(_verified_reimagined_images(md_path, generated_image_paths)) if has_draft else []
@@ -2722,7 +2784,9 @@ def _apply_search_images_after(work_dir: Path, md_path: Path, context: PipelineC
         saved_paths = image_search.download_search_images(context.keyword, count, images_dir_path)
         if not saved_paths:
             return "failed"
-        lines = [f"![{context.keyword} 관련 이미지 {i}](images/{p.name})" for i, p in enumerate(saved_paths, start=1)]
+        for i, path in enumerate(saved_paths, start=1):
+            relative = Path(os.path.relpath(path, md_path.parent)).as_posix()
+            lines.append(f"![{context.keyword} 관련 이미지 {i}]({relative})")
     else:
         urls = image_search.search_image_urls(context.keyword, count)
         if not urls:
@@ -2837,6 +2901,8 @@ def run_publish(md_path: Path, work_dir: Path, login_mode=None, account_id=None,
     """Attach to the authenticated Chrome profile and save a draft once."""
     if cancel_event is not None and cancel_event.is_set():
         return "canceled", None
+    if not is_draft_path(Path(md_path), Path(work_dir)):
+        return "failed", "네이버에 임시저장할 원고 파일의 경로를 확인해 주세요."
     lock = _draft_work_lock(work_dir)
     if not lock.acquire(blocking=False):
         return "failed", DRAFT_REVIEW_BLOCKED
@@ -2868,6 +2934,7 @@ def _publish_draft(md_path: Path, work_dir: Path, cancel_event) -> tuple[str, st
     link_fallbacks = 0
     link_audit_warning = False
     omitted_link_count = 0
+    stripped_link_count = 0
     highlight_warnings = set()
 
     def record(message):
@@ -2879,7 +2946,7 @@ def _publish_draft(md_path: Path, work_dir: Path, cancel_event) -> tuple[str, st
         logger.info("[네이버 임시저장 %s] %s", attempt_id, message)
 
     def capture_diagnostic(line):
-        nonlocal link_audit_warning, link_fallbacks, omitted_link_count
+        nonlocal link_audit_warning, link_fallbacks, omitted_link_count, stripped_link_count
         nonlocal title, phase, phase_error, last_body_step, body_timeout_step, table_failure_phase, table_warnings, plain_text_tables, link_warnings
         if line.startswith("진단: 글 제목="):
             title = line.removeprefix("진단: 글 제목=").strip() or title
@@ -2931,6 +2998,9 @@ def _publish_draft(md_path: Path, work_dir: Path, cancel_event) -> tuple[str, st
         omitted_links = re.fullmatch(r"진단: 실패한 링크와 문구 제외 - (\d+)건", line)
         if omitted_links:
             omitted_link_count = int(omitted_links[1])
+        stripped_links = re.fullmatch(r"진단: 본문 문구 유지, 링크 제외 - (\d+)건", line)
+        if stripped_links:
+            stripped_link_count = int(stripped_links[1])
         if line.startswith("진단: 링크 카드 검증 경고 -"):
             link_audit_warning = True
         highlight_warning = re.match(r"진단: 강조 미적용 또는 결과 불명 - 번호=(\d+),", line)
@@ -2994,6 +3064,10 @@ def _publish_draft(md_path: Path, work_dir: Path, cancel_event) -> tuple[str, st
             if omitted_link_count:
                 link_warning = f"실패한 링크와 문구 제외 {omitted_link_count}건"
                 warnings.append(link_warning)
+            stripped_link_warning = None
+            if stripped_link_count:
+                stripped_link_warning = f"본문 문구 유지, 링크 제외 {stripped_link_count}건"
+                warnings.append(stripped_link_warning)
             if link_audit_warning:
                 warnings.append("링크 카드 확인 필요")
             if table_warnings:
@@ -3007,7 +3081,8 @@ def _publish_draft(md_path: Path, work_dir: Path, cancel_event) -> tuple[str, st
             report(f"완료 ({monotonic() - started:.2f}초)" + (f" · {', '.join(warnings)}" if warnings else ""))
             _save_diagnostic_log(title, ", ".join(warnings) or "네이버 임시저장", attempt_id, diagnostics,
                                  outcome="경고" if warnings else "성공")
-            return "success", ", ".join(filter(None, (image_warning, emphasis_warning, link_warning))) or None
+            result_warnings = (image_warning, emphasis_warning, link_warning, stripped_link_warning)
+            return "success", ", ".join(filter(None, result_warnings)) or None
         if rc == 0x40010004:
             summary = "임시저장 CLI가 비정상 종료됐습니다. 다시 시도하기 전에 네이버 임시저장 내역을 확인하세요."
             if phase == "본문 입력" and last_body_step:
@@ -3222,18 +3297,11 @@ def run_pipeline(
 
 
 def retry_publish(work_dir: Path, account_id: str | None = None) -> dict:
-    """이미 생성된 md를 재생성 없이 발행 단계만 재시도한다.
-
-    run_generation은 work_dir 최상위에 md를 남기지만, output/ 하위에 저장하던 이전 실행
-    결과도 재시도할 수 있도록 work_dir 최상위를 먼저 찾고 없으면 output/도 확인한다.
-    """
-    md_files = [path for path in work_dir.glob("*.md") if path.name.lower() != "agents.md"]
-    if not md_files:
-        md_files = [path for path in config.output_dir(work_dir).glob("*.md") if path.name.lower() != "agents.md"]
-    if not md_files:
-        raise FileNotFoundError("재시도할 *.md 없음")
-
-    pub_status, warning = run_publish(md_files[0], work_dir, account_id=account_id)
+    """이미 생성된 원고로 네이버 임시저장을 재시도한다."""
+    draft = find_publish_draft(work_dir)
+    if draft is None:
+        raise FileNotFoundError("재시도할 원고 파일을 찾을 수 없습니다.")
+    pub_status, warning = run_publish(draft, work_dir, account_id=account_id)
 
     result_path = work_dir / "result.json"
     result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.exists() else {}

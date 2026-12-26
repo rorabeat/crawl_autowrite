@@ -16,6 +16,7 @@ import pipeline
 from image_input import ImagePromptCombo
 from pipeline import PipelineContext
 from source.core import shopping_session as shopping
+from source.ui.keyword_settings_ui import KeywordSettings
 from GetImage import image_search
 
 
@@ -358,7 +359,14 @@ class ShoppingPages:
         self.cancel_button.setEnabled(busy); self.travel_cancel_button.setEnabled(busy)
 
     def _build_settings(self):
-        layout = QVBoxLayout(self.settings_page)
+        page_layout = QVBoxLayout(self.settings_page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        page_layout.addWidget(scroll)
+        content = QWidget()
+        scroll.setWidget(content)
+        layout = QVBoxLayout(content)
         title = QLabel('설정'); title.setStyleSheet('font-size: 19px; font-weight: bold'); layout.addWidget(title)
         self.publisher_login_button = QPushButton('네이버 로그인'); self.publisher_login_button.clicked.connect(self.login_publisher)
         self.publisher_logout_button = QPushButton('로그아웃'); self.publisher_logout_button.clicked.connect(self.logout_publisher)
@@ -369,6 +377,8 @@ class ShoppingPages:
         self.login_button = QPushButton('쇼핑 커넥트 연결 확인'); self.login_button.clicked.connect(self.connect); layout.addWidget(self.login_button)
         self.brandconnect_button = QPushButton('브랜드커넥트 열기')
         self.brandconnect_button.clicked.connect(self.open_brandconnect); layout.addWidget(self.brandconnect_button)
+        self.keyword_settings = KeywordSettings(content)
+        layout.addWidget(self.keyword_settings)
         layout.addStretch()
 
     def _update_submit_label(self):

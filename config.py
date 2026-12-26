@@ -44,7 +44,8 @@ if getattr(sys, "frozen", False):
 # ---------------------------------------------------------------------------
 CRAWLER_DIR = _WORK_ROOT / "NaverBlogCrawlingByPlayWright"
 CRAWLER_SCRIPT = "blogcontentsClawring.py"
-CRAWLER_ENV_VARS = ("NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET")
+CRAWLER_ENV_VARS = ("NAVER_API_HUB_CLIENT_ID", "NAVER_API_HUB_CLIENT_SECRET")
+KEYWORD_ENV_PATH = _WORK_ROOT / ".env"
 CRAWLER_MODE = "http"
 CRAWLER_COUNT_DEFAULT = 3  # docs/PRD.md 7절 "크롤링 파라미터 기본값 미확정" — 사용자 확정값
 
