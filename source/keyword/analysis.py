@@ -1,12 +1,18 @@
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import unescape
+from itertools import zip_longest
 
-from .clients import ApiError, related_keywords, search_blog
+from .clients import ApiError, autocomplete_keywords, related_keywords, search_blog
 
 
-_HIGHLIGHT_TAG = re.compile(r'</?b\s*>', re.IGNORECASE)
+_HTML_TAG = re.compile(r'<[^>]+>')
+BLOG_SAMPLE_LIMIT = 100
+DISCOVERY_LIMIT = 100
+DISCOVERY_CHILD_LIMIT = 4
+SEARCH_AD_BATCH_SIZE = 5
+KOREA = timezone(timedelta(hours=9))
 
 
 def normalize(text):
@@ -58,6 +64,8 @@ class KeywordResult:
     direct_sample: int | None = None
     direct_unclear: int = 0
     search_keyword_matched: bool | None = None
+    blog_sample_limit: int | None = None
+    discovery_sources: list[str] = field(default_factory=list)
 
     @property
     def monthly_bounds(self):
@@ -73,38 +81,19 @@ class KeywordResult:
     @property
     def competition_upper_bound(self):
         lower, upper = self.monthly_bounds
-        if self.status == 'complete' and self.exact_30 and upper is not None and lower > 0:
-            return 100 * self.count_30 / lower
+        publications = self.competition_publications
+        if publications is not None and upper is not None and lower > 0:
+            return 100 * publications / lower
+        return None
+
+    @property
+    def competition_publications(self):
+        if self.status == 'complete' and (self.blog_sample_limit is not None or self.title_exact_30):
+            return self.title_count_30
         return None
 
     def to_dict(self):
         return asdict(self)
-
-
-def top_blog_snippets(word, credentials, cancel):
-    page = search_blog(word, credentials, cancel, display=10, sort='sim')
-    if (not isinstance(page, dict) or not isinstance(page.get('items'), list)
-            or type(page.get('total')) is not int or page['total'] < 0):
-        raise ApiError('response')
-    expected = min(page['total'], 10)
-    if len(page['items']) < expected:
-        raise ApiError('response')
-    snippets = []
-    seen = set()
-    for item in page['items'][:expected]:
-        if not isinstance(item, dict) or not isinstance(item.get('link'), str) or not item['link'].strip():
-            raise ApiError('response')
-        link = item['link'].strip()
-        if link in seen:
-            continue
-        seen.add(link)
-        snippet = {}
-        for field, limit in (('title', 300), ('description', 600)):
-            value = item.get(field)
-            snippet[field] = (' '.join(unescape(_HIGHLIGHT_TAG.sub('', value)).split())[:limit]
-                              if isinstance(value, str) else '')
-        snippets.append(snippet)
-    return snippets
 
 
 def _keyword_rows(hints, credentials, cancel):
@@ -132,9 +121,8 @@ def _related_records(term, credentials, cancel):
 
 def _candidate_records(candidates, credentials, cancel):
     records = {}
-    batch_size = 5  # SearchAd keywordstool accepts up to five hint keywords per request.
-    for start in range(0, len(candidates), batch_size):
-        batch = candidates[start:start + batch_size]
+    for start in range(0, len(candidates), SEARCH_AD_BATCH_SIZE):
+        batch = candidates[start:start + SEARCH_AD_BATCH_SIZE]
         volumes = {}
         for word, pc, mobile in _keyword_rows(','.join(batch), credentials, cancel):
             key = keyword_match_key(word)
@@ -147,14 +135,197 @@ def _candidate_records(candidates, credentials, cancel):
     return records
 
 
-def analyze(term, search_credentials, ad_credentials, cancel, on_result=lambda x: None, on_progress=lambda *x: None,
-            *, maximum_volume=0, candidates=None):
+def _validate_term(term):
     if not term.strip() or ',' in term:
         raise ValueError('대표어 하나를 입력해 주세요. 쉼표는 사용할 수 없습니다.')
-    korea = timezone(timedelta(hours=9))
-    today = datetime.now(korea).date()
-    week_start = today - timedelta(days=6)
-    month_start = today - timedelta(days=29)
+
+
+def _candidate_word(value):
+    if isinstance(value, str) and value.isprintable() and ',' not in value:
+        word = ' '.join(value.split())
+        if 1 <= len(word) <= 80:
+            return word
+    return ''
+
+
+def _save_volume(volumes, key, pc, mobile):
+    old_pc, old_mobile = volumes.get(key, (None, None))
+    volumes[key] = (pc if pc is not None else old_pc, mobile if mobile is not None else old_mobile)
+
+
+def _candidate_stream(suggestions, related):
+    for autocomplete, ad_word in zip_longest(suggestions, related):
+        if autocomplete is not None:
+            yield autocomplete, '네이버 자동완성'
+        if ad_word is not None:
+            yield ad_word, '검색광고 연관어'
+
+
+def discover(term, ad_credentials, cancel, on_result=lambda result: None, on_progress=lambda done, total: None,
+             *, on_notice=lambda message: None, maximum_volume=0, extra_candidates=None):
+    _validate_term(term)
+    candidates = {}
+    volumes = {}
+    unavailable = set()
+    reported = set()
+
+    def read(provider, loader):
+        if cancel.is_set() or provider in unavailable:
+            return None
+        try:
+            return list(loader())
+        except ApiError as error:
+            if error.kind == 'cancelled':
+                return None
+            if provider not in reported:
+                on_notice(f'{provider} 일부 확인 실패 · 가능한 후보는 계속 표시합니다.')
+                reported.add(provider)
+            if error.kind in {'authentication', 'network', 'rate_limit', 'server'}:
+                unavailable.add(provider)
+            return None
+
+    def add(value, source):
+        word = _candidate_word(value)
+        if not word:
+            return
+        key = keyword_match_key(word)
+        if key not in candidates:
+            if len(candidates) >= DISCOVERY_LIMIT:
+                return
+            candidates[key] = (word, [])
+        sources = candidates[key][1]
+        if source == '네이버 자동완성' and '네이버 자동완성' not in sources and '대표 키워드' not in sources:
+            candidates[key] = (word, sources)
+        if source not in sources:
+            sources.append(source)
+
+    def expand(query):
+        suggestions = read('네이버 자동완성', lambda: autocomplete_keywords(query, cancel)) or []
+        ads = read('네이버 검색광고', lambda: _keyword_rows(query, ad_credentials, cancel)) or []
+        for word, pc, mobile in ads:
+            _save_volume(volumes, keyword_match_key(word), pc, mobile)
+        return list(_candidate_stream(suggestions, (word for word, _pc, _mobile in ads)))
+
+    term = term.strip()
+    add(term, '대표 키워드')
+    root_rows = expand(term)
+    seed_key = keyword_match_key(term)
+    children = {}
+    for word, _source in root_rows:
+        word = _candidate_word(word)
+        key = keyword_match_key(word)
+        if key and key != seed_key:
+            children.setdefault(key, word)
+            if len(children) == DISCOVERY_CHILD_LIMIT:
+                break
+    child_rows = [expand(word) for word in children.values() if not cancel.is_set()]
+    extras = ((word, 'AI 후보') for word in extra_candidates or ())
+    for group in zip_longest(root_rows, extras, *child_rows):
+        for row in group:
+            if row is not None:
+                add(*row)
+
+    missing = []
+    for key, (word, _sources) in candidates.items():
+        pc, mobile = volumes.get(key, (None, None))
+        if (None in (pc, mobile)
+                and (not maximum_volume or search_volume_bounds(pc, mobile)[0] <= maximum_volume)):
+            missing.append(word)
+    unmatched = set()
+    for start in range(0, len(missing), SEARCH_AD_BATCH_SIZE):
+        if cancel.is_set() or '네이버 검색광고' in unavailable:
+            break
+        batch = missing[start:start + SEARCH_AD_BATCH_SIZE]
+        requested = {keyword_match_key(word) for word in batch}
+        matches = read('네이버 검색광고', lambda: _keyword_rows(','.join(batch), ad_credentials, cancel))
+        if matches is None:
+            continue
+        for word, pc, mobile in matches:
+            key = keyword_match_key(word)
+            if key in requested:
+                _save_volume(volumes, key, pc, mobile)
+        unmatched.update(requested - volumes.keys())
+
+    results = []
+    for key, (word, sources) in candidates.items():
+        pc, mobile = volumes.get(key, (None, None))
+        if maximum_volume and search_volume_bounds(pc, mobile)[0] > maximum_volume:
+            continue
+        results.append(KeywordResult(word, normalize(word), term, pc, mobile, status='unmeasured',
+                                     search_keyword_matched=True if key in volumes else False if key in unmatched else None,
+                                     discovery_sources=sources))
+    on_progress(0, len(results))
+    emitted = []
+    for index, result in enumerate(results, 1):
+        if cancel.is_set():
+            break
+        emitted.append(result)
+        on_result(result)
+        on_progress(index, len(results))
+    return emitted
+
+
+def _count_blog_sample(result, page, today, week_start, month_start):
+    if (not isinstance(page, dict) or not isinstance(page.get('items'), list)
+            or type(page.get('total')) is not int or page['total'] < len(page['items'])):
+        raise ApiError('response')
+    items = page['items'][:BLOG_SAMPLE_LIMIT]
+    tokens = normalize(result.keyword).split()
+    links = set()
+    invalid_row = False
+    missing_link = False
+    crossed_week = False
+    crossed_month = False
+    result.title_count_30 = 0
+    result.title_count_7 = 0
+    for item in items:
+        if not isinstance(item, dict):
+            invalid_row = True
+            continue
+        postdate = str(item.get('postdate', ''))
+        if len(postdate) != 8:
+            invalid_row = True
+            continue
+        try:
+            day = datetime.strptime(postdate, '%Y%m%d').date()
+        except ValueError:
+            invalid_row = True
+            continue
+        if day < week_start:
+            crossed_week = True
+        if day < month_start:
+            crossed_month = True
+            break
+        if day > today:
+            continue
+        # The legacy title metric counts matching rows regardless of their links.
+        title = unescape(_HTML_TAG.sub('', str(item.get('title') or ''))).casefold()
+        if all(token in title for token in tokens):
+            result.title_count_30 += 1
+            result.title_count_7 += day >= week_start
+        link = item.get('link')
+        if not isinstance(link, str) or not link.strip():
+            missing_link = True
+        elif (link := link.strip()) not in links:
+            links.add(link)
+            result.count_30 += 1
+            result.count_7 += day >= week_start
+
+    exhausted = len(items) >= page['total']
+    if not crossed_month and len(items) < min(page['total'], BLOG_SAMPLE_LIMIT):
+        invalid_row = True
+    result.title_exact_7 = not invalid_row and (exhausted or crossed_week)
+    result.title_exact_30 = not invalid_row and (exhausted or crossed_month)
+    result.exact_7 = result.title_exact_7 and not missing_link
+    result.exact_30 = result.title_exact_30 and not missing_link
+    if invalid_row:
+        result.status = 'incomplete'
+        result.error = 'invalid_data'
+
+
+def analyze(term, search_credentials, ad_credentials, cancel, on_result=lambda x: None, on_progress=lambda *x: None,
+            *, maximum_volume=0, candidates=None):
+    _validate_term(term)
     records = (_related_records(term, ad_credentials, cancel) if candidates is None
                else _candidate_records(candidates, ad_credentials, cancel))
     if maximum_volume:
@@ -163,89 +334,37 @@ def analyze(term, search_credentials, ad_credentials, cancel, on_result=lambda x
             key: record for key, record in records.items()
             if search_volume_bounds(record[1], record[2])[0] <= maximum_volume
         }
-    on_progress(0, len(records))
+    rows = [KeywordResult(word, key, term, pc, mobile, search_keyword_matched=matched)
+            for key, (word, pc, mobile, matched) in records.items()]
+    return _measure_rows(rows, search_credentials, cancel, on_result, on_progress)
+
+
+def measure_candidates(candidates, search_credentials, cancel, on_result=lambda result: None,
+                       on_progress=lambda done, total: None):
+    unique = {}
+    for candidate in candidates:
+        unique.setdefault(keyword_match_key(candidate.keyword), candidate)
+    return _measure_rows(list(unique.values()), search_credentials, cancel, on_result, on_progress)
+
+
+def _measure_rows(rows, search_credentials, cancel, on_result, on_progress):
+    today = datetime.now(KOREA).date()
+    week_start = today - timedelta(days=6)
+    month_start = today - timedelta(days=29)
+    on_progress(0, len(rows))
     results = []
-    for index, (key, (word, pc, mobile, matched)) in enumerate(records.items()):
+    for index, row in enumerate(rows, 1):
         if cancel.is_set():
             break
-        result = KeywordResult(word, key, term, pc, mobile, checked_at=datetime.now(korea).isoformat(),
-                               search_keyword_matched=matched)
-        tokens = normalize(word).split()
-        seen = {}
-        title_matches = {}
-        incomplete = False
-        ended = False
-        boundary7 = False
+        result = KeywordResult(row.keyword, row.key, row.seed, row.pc, row.mobile,
+                               checked_at=datetime.now(KOREA).isoformat(),
+                               search_keyword_matched=row.search_keyword_matched,
+                               blog_sample_limit=BLOG_SAMPLE_LIMIT, discovery_sources=row.discovery_sources.copy())
         try:
-            for start in range(1, 1000, 100):
-                if cancel.is_set():
-                    raise ApiError('cancelled')
-                page = search_blog(word, search_credentials, cancel, start=start)
-                if (not isinstance(page, dict) or not isinstance(page.get('items'), list)
-                        or type(page.get('total')) is not int or page['total'] < 0):
-                    raise ApiError('response')
-                items = page['items']
-                older = False
-                for item in items:
-                    if not isinstance(item, dict):
-                        incomplete = True
-                        continue
-                    link = item.get('link')
-                    postdate = item.get('postdate')
-                    if (not isinstance(link, str) or not link.strip()
-                            or not isinstance(postdate, str) or len(postdate) != 8):
-                        incomplete = True
-                        continue
-                    try:
-                        day = datetime.strptime(postdate, '%Y%m%d').date()
-                    except ValueError:
-                        incomplete = True
-                        continue
-                    if day < week_start:
-                        boundary7 = True
-                    if day < month_start:
-                        older = True
-                    if day > today:
-                        continue
-                    if link not in seen:
-                        seen[link] = day
-                        if day >= month_start:
-                            result.count_30 += 1
-                            if day >= week_start:
-                                result.count_7 += 1
-                    if seen[link] >= month_start and not title_matches.get(link):
-                        title = item.get('title')
-                        if isinstance(title, str):
-                            cleaned_title = normalize(unescape(_HIGHLIGHT_TAG.sub('', title)))
-                            if cleaned_title:
-                                title_matches[link] = all(token in cleaned_title for token in tokens)
-                if older or start + len(items) - 1 >= page['total']:
-                    ended = True
-                    break
-                if len(items) < 100:
-                    incomplete = True
-                    break
-            result.exact_7 = not incomplete and (ended or boundary7)
-            result.exact_30 = not incomplete and ended
-            result.title_count_7 = 0
-            result.title_count_30 = 0
-            result.title_exact_7 = result.exact_7
-            result.title_exact_30 = result.exact_30
-            for link, day in seen.items():
-                if day < month_start:
-                    continue
-                matched = title_matches.get(link)
-                if matched is None:
-                    result.title_exact_30 = False
-                    if day >= week_start:
-                        result.title_exact_7 = False
-                elif matched:
-                    result.title_count_30 += 1
-                    if day >= week_start:
-                        result.title_count_7 += 1
-            if not result.exact_30 or not result.exact_7:
-                result.status = 'incomplete'
-                result.error = 'invalid_data' if incomplete else 'page_limit'
+            page = search_blog(row.keyword, search_credentials, cancel, start=1, display=BLOG_SAMPLE_LIMIT, sort='date')
+            if cancel.is_set():
+                break
+            _count_blog_sample(result, page, today, week_start, month_start)
         except ApiError as exc:
             if exc.kind == 'cancelled':
                 break
@@ -255,7 +374,7 @@ def analyze(term, search_credentials, ad_credentials, cancel, on_result=lambda x
             result.error = exc.kind
         results.append(result)
         on_result(result)
-        on_progress(index + 1, len(records))
+        on_progress(index, len(rows))
     return results
 
 

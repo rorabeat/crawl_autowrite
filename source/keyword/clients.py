@@ -60,6 +60,24 @@ def related_keywords(query, credentials, cancel):
     return _get('https://api.searchad.naver.com/keywordstool', headers, {'hintKeywords': ''.join(query.split()), 'showDetail': '1'}, cancel)
 
 
+def autocomplete_keywords(query, cancel):
+    params = {
+        'q': query, 'con': 0, 'frm': 'nv', 'ans': 2, 'r_format': 'json',
+        'r_enc': 'UTF-8', 'r_unicode': 0, 't_koreng': 1,
+    }
+    data = _get('https://ac.search.naver.com/nx/ac', {}, params, cancel)
+    groups = data.get('items') if isinstance(data, dict) else None
+    if not isinstance(groups, list) or any(not isinstance(group, list) for group in groups):
+        raise ApiError('response')
+    suggestions = []
+    for group in groups:
+        for row in group:
+            if not isinstance(row, list) or not row or not isinstance(row[0], str):
+                raise ApiError('response')
+            suggestions.append(row[0])
+    return suggestions
+
+
 def check_connection(service, values, cancel):
     try:
         if service in ('search', 'naver_search'):

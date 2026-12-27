@@ -113,6 +113,7 @@ def main() -> int:
 
                 # Late uploads must never race a second insertion in the same draft.
                 retried_table = False
+                retried_editor = False
                 image_failures: dict[int, int] = {}
                 while True:
                     with editor.draft_stage("에디터 진입"):
@@ -127,7 +128,16 @@ def main() -> int:
                         page.on("close", lambda closed: print(
                             "진단: 임시저장 완료 후 작성 탭이 닫혔습니다." if saved
                             else "진단: 저장 확인 전 작성 탭이 닫혔습니다.", flush=True))
-                        frame = editor.open_editor(page, config.blog_id)
+                        try:
+                            frame = editor.open_editor(
+                                page, config.blog_id, retry_title_in_new_tab=not retried_editor,
+                            )
+                        except editor.EditorTitleReadyTimeout:
+                            if retried_editor or not browser.is_connected():
+                                raise
+                            retried_editor = True
+                            print("진단: 제목 영역 조작 시간 초과 - 글 입력 전 새 탭에서 에디터를 다시 엽니다 (1/1).", flush=True)
+                            continue
                         if editor_opened:
                             Path(editor_opened).touch()
 

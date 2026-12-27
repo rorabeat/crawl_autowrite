@@ -73,8 +73,14 @@ def test_publish_reports_one_omitted_link(tmp_path, monkeypatch, diagnostic, war
 
 
 @pytest.mark.parametrize('managed,recovered', [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize('authenticated,saved,input_failed', [(True, True, False), (True, False, False), (True, None, False), (False, False, False), (True, True, True), (True, True, 'native'), (True, True, 'both'), (True, True, 'image'), (True, True, 'stuck'), (True, True, 'link_blocked'), (True, True, 'link_omitted'), (True, False, 'link_omitted')])
-def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, saved, input_failed, managed, recovered):
+@pytest.mark.parametrize('authenticated,saved,input_failed,editor_timeout', [
+    (True, True, False, False), (True, False, False, False), (True, None, False, False),
+    (False, False, False, False), (True, True, True, False), (True, True, 'native', False),
+    (True, True, 'both', False), (True, True, 'image', False), (True, True, 'stuck', False),
+    (True, True, 'link_blocked', False), (True, True, 'link_omitted', False),
+    (True, False, 'link_omitted', False), (True, True, False, True),
+])
+def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, saved, input_failed, managed, recovered, editor_timeout):
     profile = tmp_path / 'chrome'; profile.mkdir()
     (profile / 'DevToolsActivePort').write_text('12345\n/devtools/browser/test\n')
     draft = tmp_path / 'post.md'; draft.write_text('# test')
@@ -101,6 +107,9 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
     for name in ('LoginFailedError', 'AuthChallengeTimeoutError', 'SessionVerificationError'):
         setattr(login, name, type(name, (Exception,), {}))
     editor = MagicMock(); editor.save_draft.return_value = saved; editor.EditorError = type('EditorError', (Exception,), {})
+    editor.EditorTitleReadyTimeout = type('EditorTitleReadyTimeout', (editor.EditorError,), {})
+    if editor_timeout:
+        editor.open_editor.side_effect = [editor.EditorTitleReadyTimeout(), MagicMock()]
     editor.NativeTableError = type('NativeTableError', (editor.EditorError,), {})
     editor.ImageUploadTimeout = type('ImageUploadTimeout', (editor.EditorError,), {})
     editor.LinkInsertionError = type('LinkInsertionError', (editor.EditorError,), {})
@@ -154,6 +163,12 @@ def test_cli_reuses_session_without_login(tmp_path, monkeypatch, authenticated, 
     if authenticated:
         assert editor.open_editor.call_args_list[0].args[0] is pages[0]
         pages[0].bring_to_front.assert_called_once()
+    if editor_timeout:
+        assert editor.open_editor.call_count == 2
+        assert editor.open_editor.call_args.args[0] is pages[1]
+        assert editor.open_editor.call_args.kwargs == {'retry_title_in_new_tab': False}
+        editor.input_title.assert_called_once()
+        editor.save_draft.assert_called_once_with(pages[1])
     for page in pages:
         page.close.assert_not_called()
         if authenticated and saved and not body_failed and page is editor.save_draft.call_args.args[0]:

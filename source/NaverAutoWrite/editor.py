@@ -82,9 +82,6 @@ _LINE_LINK_PATTERN = re.compile(r"\[[^\]]+\]\(https?://[^)\s]+\)|https?://\S+")
 # URL 자체에는 포함시키지 않는다.
 _TRAILING_URL_PUNCTUATION = ".,)]>\"'"
 LINK_STYLE_TIMEOUT_MS = 5_000
-# 네이버 링크 미리보기(OG) 조회는 외부 네트워크 요청이라 일시적으로 실패할 수 있어
-# 돋보기(검색) 버튼을 최대 이 횟수만큼 다시 눌러본다(_apply_link 참조).
-LINK_SEARCH_RETRY_COUNT = 2
 LINK_PREVIEW_ERROR_TEXT = "링크 정보를 불러오는 데 실패했습니다"
 _AFFILIATE_DISCLOSURE = re.compile(r"일정액의 수수료를 제공받을 수 있습니다|여행 커넥트 활동의 일환")
 _AFFILIATE_DOMAINS = {"naver.me", "link.coupang.com", "naver.link"}
@@ -177,6 +174,10 @@ class EditorError(Exception):
     """에디터 진입/조작 중 복구 불가능한 오류가 발생했을 때 발생한다."""
 
 
+class EditorTitleReadyTimeout(EditorError):
+    """The title could not be clicked during editor preparation."""
+
+
 class LinkInsertionError(EditorError):
     def __init__(self, number: int, *, required: bool = False):
         self.number = number
@@ -218,6 +219,8 @@ def _editor_error_detail(exc: Exception) -> str:
             ('intercepts pointer events', '다른 요소가 마우스 조작을 가림'),
             ('not enabled', '버튼 비활성'),
             ('not visible', '요소가 보이지 않음'),
+            ('not stable', '요소 위치 또는 크기가 계속 변함'),
+            ('outside of the viewport', '요소가 화면 밖에 있음'),
             ('not editable', '입력 영역이 편집 불가'),
             ('detached', '에디터에서 대상 요소가 분리됨'),
             ('Target page, context or browser has been closed', '탭 또는 Chrome 연결 종료'),
@@ -654,7 +657,7 @@ def _dismiss_draft_recovery_popup(frame: Any) -> None:
         button.click(timeout=POPUP_CHECK_TIMEOUT_MS)
 
 
-def open_editor(page: Any, blog_id: str) -> Any:
+def open_editor(page: Any, blog_id: str, *, retry_title_in_new_tab: bool = False) -> Any:
     """Open and verify a blank editor before entering any draft content."""
     write_url = (WRITE_URL_TEMPLATE.format(blog_id=blog_id) if blog_id
                  else "https://blog.naver.com/MyBlog.naver?Redirect=Write&")
@@ -685,8 +688,10 @@ def open_editor(page: Any, blog_id: str) -> Any:
             title = frame.locator(TITLE_SECTION_SELECTOR)
             try:
                 title.click(trial=True, timeout=POPUP_CHECK_TIMEOUT_MS)
-            except PlaywrightTimeoutError:
+            except PlaywrightTimeoutError as exc:
                 # The editor can show its recovery or help popup after the iframe loads.
+                print(f"진단: 제목 영역 조작 지연 - 시도={progress}, "
+                      f"{_title_check_detail(exc, POPUP_CHECK_TIMEOUT_MS)}", flush=True)
                 stage = "지연 팝업 확인"
                 clear_popups(frame)
                 stage = "제목 영역 조작 대기"
@@ -697,15 +702,34 @@ def open_editor(page: Any, blog_id: str) -> Any:
                 state="visible", timeout=EDITOR_CONTROL_TIMEOUT_MS,
             )
         except PlaywrightError as exc:
+            detail = (_title_check_detail(exc, EDITOR_CONTROL_TIMEOUT_MS)
+                      if stage == "제목 영역 조작 대기" else _editor_error_detail(exc))
             print(f"진단: 에디터 준비 실패 - 시도={progress}, 단계={stage}, "
-                  f"{_editor_error_detail(exc)}", flush=True)
+                  f"{detail}", flush=True)
+            message = f"글쓰기 에디터가 준비되지 않았습니다 ({stage}, 시도 {progress})."
+            if (retry_title_in_new_tab and stage == "제목 영역 조작 대기"
+                    and isinstance(exc, PlaywrightTimeoutError)):
+                raise EditorTitleReadyTimeout(message) from exc
             if (isinstance(exc, PlaywrightTimeoutError)
                     and attempt < EDITOR_OPEN_MAX_ATTEMPTS and not page.is_closed()):
                 continue
-            raise EditorError(f"글쓰기 에디터가 준비되지 않았습니다 ({stage}, 시도 {progress}).") from exc
+            raise EditorError(message) from exc
 
         print(f"진단: 에디터 준비 완료 - 시도={progress}", flush=True)
         return frame
+
+
+def _title_check_detail(exc: PlaywrightError, timeout_ms: int) -> str:
+    message = str(exc)
+    detail = _editor_error_detail(exc)
+    if 'locator resolved to' in message:
+        resolution = '요소 발견'
+    elif 'waiting for locator(' in message and isinstance(exc, PlaywrightTimeoutError):
+        resolution = '일치하는 표시 요소를 확인하지 못함'
+    else:
+        resolution = '요소 발견 여부 미확인'
+    return (f'선택자={TITLE_SECTION_SELECTOR}, 제한={timeout_ms}ms, '
+            f'탐색={resolution}, {detail}')
 
 
 def input_title(frame: Any, title: str) -> None:
@@ -1431,7 +1455,6 @@ def _apply_link(frame: Any, url: str, *, link_number: int = 1) -> bool | None:
     except ValueError:
         domain = '확인 불가'
     started = monotonic()
-    attempt = 0
     stage = '링크 팝업 열기'
     url_input = frame.locator(LINK_URL_INPUT_SELECTOR)
     preview_error = frame.get_by_text(LINK_PREVIEW_ERROR_TEXT, exact=False).first
@@ -1442,58 +1465,28 @@ def _apply_link(frame: Any, url: str, *, link_number: int = 1) -> bool | None:
         stage = 'URL 입력'
         url_input.fill(url, timeout=LINK_STYLE_TIMEOUT_MS)
         confirm = frame.locator(LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
-        for attempt in range(1, LINK_SEARCH_RETRY_COUNT + 1):
-            try:
-                stage = '미리보기 요청 주소 확인'
-                if url_input.input_value(timeout=LINK_STYLE_TIMEOUT_MS) != url:
-                    raise EditorError('미리보기 요청 전에 링크 입력값이 변경되었습니다.')
-                stage = '미리보기 요청'
-                frame.locator(LINK_SEARCH_BUTTON_SELECTOR).click(timeout=LINK_STYLE_TIMEOUT_MS)
-                stage = '미리보기 응답 대기'
-                if preview_error.is_visible() and not confirm.is_visible():
-                    preview_failed = True
-                    raise EditorError("미리보기 정보를 불러오지 못했습니다.")
-                confirm.wait_for(state='visible', timeout=LINK_STYLE_TIMEOUT_MS * 2)
-                break
-            except PlaywrightTimeoutError as exc:
-                if stage in ('미리보기 요청', '미리보기 응답 대기') and confirm.is_visible():
-                    break
-                if stage == '미리보기 응답 대기' and (
-                    preview_error.is_visible() or attempt == LINK_SEARCH_RETRY_COUNT
-                ):
-                    preview_failed = True
-                    raise
-                if attempt == LINK_SEARCH_RETRY_COUNT:
-                    raise
-                print(f'진단: 링크 미리보기 재시도 - 번호={link_number}, 도메인={domain}, 단계={stage}, '
-                      f'시도={attempt}/{LINK_SEARCH_RETRY_COUNT}, 경과={monotonic() - started:.2f}초, '
-                      f'{_editor_error_detail(exc)}', flush=True)
+        stage = '미리보기 요청 주소 확인'
+        if url_input.input_value(timeout=LINK_STYLE_TIMEOUT_MS) != url:
+            raise EditorError('미리보기 요청 전에 링크 입력값이 변경되었습니다.')
+        stage = '미리보기 요청'
+        frame.locator(LINK_SEARCH_BUTTON_SELECTOR).click(timeout=LINK_STYLE_TIMEOUT_MS)
+        stage = '미리보기 응답 대기'
+        if preview_error.is_visible() and not confirm.is_visible():
+            preview_failed = True
+            raise EditorError("미리보기 정보를 불러오지 못했습니다.")
+        confirm.wait_for(state='visible', timeout=LINK_STYLE_TIMEOUT_MS * 2)
         stage = '카드 삽입 확인 버튼 조작 가능 대기'
-        use_dom_click = False
-        try:
-            confirm.click(trial=True, timeout=LINK_STYLE_TIMEOUT_MS)
-        except PlaywrightTimeoutError as exc:
-            print(f'진단: 링크 확인 버튼 대기 재시도 - 번호={link_number}, 도메인={domain}, '
-                  f'{_editor_error_detail(exc)}', flush=True)
-            try:
-                confirm.click(trial=True, timeout=LINK_STYLE_TIMEOUT_MS)
-            except PlaywrightTimeoutError:
-                if not confirm.is_visible():
-                    raise
-                use_dom_click = True
+        confirm.click(trial=True, timeout=LINK_STYLE_TIMEOUT_MS)
         cards = frame.locator(LINK_CARD_SELECTOR)
-        new_card = cards.nth(cards.count())
+        previous_count = cards.count()
+        new_card = cards.nth(previous_count)
         stage = '카드 삽입 주소 확인'
         if url_input.input_value(timeout=LINK_STYLE_TIMEOUT_MS) != url:
             raise EditorError('카드 삽입 전에 링크 입력값이 변경되었습니다.')
         stage = '카드 삽입 확인 버튼 클릭'
         submission_started = True
         try:
-            if use_dom_click:
-                print(f'진단: 링크 확인 버튼 DOM 클릭 - 번호={link_number}', flush=True)
-                confirm.evaluate('button => button.click()', timeout=LINK_STYLE_TIMEOUT_MS)
-            else:
-                confirm.click(timeout=LINK_STYLE_TIMEOUT_MS)
+            confirm.click(timeout=LINK_STYLE_TIMEOUT_MS)
         except PlaywrightTimeoutError:
             # The click may have reached the editor. Check its effect without submitting again.
             if not new_card.is_visible() or url_input.is_visible():
@@ -1512,7 +1505,7 @@ def _apply_link(frame: Any, url: str, *, link_number: int = 1) -> bool | None:
         else:
             diagnosis = '링크 삽입 요청 전 실패'
         print(f'진단: {diagnosis} - 번호={link_number}, 도메인={domain}, 단계={stage}, '
-              f'미리보기 시도={attempt}/{LINK_SEARCH_RETRY_COUNT}, 경과={monotonic() - started:.2f}초, '
+              f'경과={monotonic() - started:.2f}초, '
               f'{_editor_error_detail(exc)}', flush=True)
         try:
             close_button = frame.locator(LINK_POPUP_CLOSE_BUTTON_SELECTOR + ':visible')
@@ -1524,7 +1517,7 @@ def _apply_link(frame: Any, url: str, *, link_number: int = 1) -> bool | None:
                     # The click may have closed the popup before Playwright returned.
                     print(f'진단: 링크 팝업 닫기 조작 시간 초과 - 번호={link_number}, '
                           f'{_editor_error_detail(close_error)}', flush=True)
-                    if not submission_started and url_input.is_visible():
+                    if url_input.is_visible():
                         # Find the close button in the same popup as this URL and its confirm button.
                         close_clicked = url_input.evaluate('''(input, [confirmSelector, closeSelector]) => {
                             for (let panel = input.parentElement; panel && panel !== input.ownerDocument.body;
@@ -1544,6 +1537,11 @@ def _apply_link(frame: Any, url: str, *, link_number: int = 1) -> bool | None:
             url_input.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
             close_button.wait_for(state='hidden', timeout=POPUP_CHECK_TIMEOUT_MS)
             print(f'진단: 링크 팝업 닫힘 확인 - 번호={link_number}', flush=True)
+            if isinstance(exc, PlaywrightTimeoutError):
+                if submission_started and cards.count() != previous_count:
+                    return False
+                print(f'진단: 링크 시간 초과로 건너뜀 - 번호={link_number}, 단계={stage}', flush=True)
+                return None
             if not submission_started:
                 return None
         except PlaywrightError as cleanup_error:

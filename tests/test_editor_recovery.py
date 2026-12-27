@@ -40,6 +40,22 @@ def test_open_editor_rechecks_late_popups_before_marking_editor_ready(editor, mo
     body.first.wait_for.assert_called_once_with(state='visible', timeout=10000)
 
 
+def test_open_editor_requests_fresh_tab_after_title_timeout(editor, monkeypatch):
+    page = MagicMock()
+    frame = page.frame_locator.return_value
+    title = frame.locator(editor.TITLE_SECTION_SELECTOR)
+    title.click.side_effect = PlaywrightTimeoutError('title unavailable')
+    monkeypatch.setattr(editor, '_dismiss_draft_recovery_popup', MagicMock())
+    monkeypatch.setattr(editor, '_dismiss_optional_popups', MagicMock())
+
+    with pytest.raises(editor.EditorTitleReadyTimeout):
+        editor.open_editor(page, 'example', retry_title_in_new_tab=True)
+
+    page.goto.assert_called_once()
+    page.close.assert_not_called()
+    assert title.click.call_args_list == [call(trial=True, timeout=3000), call(trial=True, timeout=10000)]
+
+
 @pytest.mark.parametrize('failed_stage', ['글쓰기 페이지 이동', '글쓰기 프레임 표시 대기',
                                           '제목 영역 조작 대기', '본문 영역 표시 대기'])
 def test_open_editor_reopens_same_page_after_preparation_timeout(editor, monkeypatch, capsys, failed_stage):
@@ -247,13 +263,12 @@ def test_quotation_click_timeout_checks_insertion_without_clicking_twice(editor,
 
 
 @pytest.mark.parametrize('result', ['inserted', 'click_timeout_saved', 'click_timeout_unconfirmed', 'popup_stuck'])
-def test_link_readiness_retry_does_not_submit_twice(editor, monkeypatch, capsys, result):
+def test_link_click_timeout_does_not_submit_twice(editor, capsys, result):
     selectors = {}
     frame = MagicMock()
     frame.locator.side_effect = lambda selector: selectors.setdefault(selector, MagicMock())
     confirm = frame.locator(editor.LINK_CONFIRM_BUTTON_SELECTOR + ':visible:enabled')
-    confirm.click.side_effect = [PlaywrightTimeoutError('overlay intercepts pointer events'), None,
-                                 None if result == 'inserted' else PlaywrightTimeoutError('click timeout')]
+    confirm.click.side_effect = [None, None if result == 'inserted' else PlaywrightTimeoutError('click timeout')]
     cards = frame.locator(editor.LINK_CARD_SELECTOR)
     cards.count.return_value = 2
     cards.nth.return_value.is_visible.return_value = result == 'click_timeout_saved'
@@ -268,13 +283,13 @@ def test_link_readiness_retry_does_not_submit_twice(editor, monkeypatch, capsys,
 
     inserted = editor._apply_link(frame, 'https://example.test/private', link_number=3)
 
-    assert inserted == (not unconfirmed)
-    assert [call.kwargs.get('trial', False) for call in confirm.click.call_args_list] == [True, True, False]
+    assert inserted is (None if result == 'click_timeout_unconfirmed' else not unconfirmed)
+    assert [call.kwargs.get('trial', False) for call in confirm.click.call_args_list] == [True, False]
     cards.nth.assert_called_once_with(2)
     if result == 'inserted':
         cards.nth.return_value.wait_for.assert_called_once()
     log = capsys.readouterr().out
-    assert '링크 확인 버튼 대기 재시도' in log
+    assert ('링크 시간 초과로 건너뜀' in log) == (result == 'click_timeout_unconfirmed')
     assert ('링크 미적용 또는 결과 불명' in log) == unconfirmed
     assert ('링크 팝업 정리 실패' in log) == (result == 'popup_stuck')
     assert '/private' not in log
@@ -449,7 +464,7 @@ def test_link_popup_recovery_in_chromium(editor, monkeypatch, case):
         ''')
         page.evaluate('value => window.testCase = value', case)
         url = 'https://example.test/first'
-        expected = {'normal': True, 'obscured_confirm': True, 'disabled_confirm': None, 'stuck_popup': False}
+        expected = {'normal': True, 'obscured_confirm': None, 'disabled_confirm': None, 'stuck_popup': False}
         assert editor._apply_link(page, url) is expected[case]
         assert page.locator('#popup').is_visible() is (case == 'stuck_popup')
         assert page.evaluate('window.submissions') == (1 if expected[case] else 0)
@@ -473,8 +488,9 @@ def card_first_page():
         browser.close()
 
 
-@pytest.mark.parametrize('case', ['first', 'inline', 'consecutive', 'same_label', 'wrong_url'])
-def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_page, case):
+@pytest.mark.parametrize('case', ['first', 'inline', 'consecutive', 'same_label', 'wrong_url',
+                                  'card_timeout', 'preview_timeout'])
+def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_page, case, capsys):
     monkeypatch.setattr(editor, 'LINK_STYLE_TIMEOUT_MS', 400)
     monkeypatch.setattr(editor, 'EDITOR_CONTROL_TIMEOUT_MS', 1000)
     good = 'https://good.test/'
@@ -487,6 +503,10 @@ def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_p
                          f'[Next]({next_url})', 'After'], ['Keep', 'Next', 'After']),
         'same_label': (['Same', f'[Same]({good})', f'[Same]({next_url})'], ['Same', 'Same', 'Same']),
         'wrong_url': ([f'[Do not type]({good})', 'After'], []),
+        'card_timeout': ([f'[Keep]({good})', '[Omit](https://www.youtube.com/watch?v=test)',
+                          f'[Next]({next_url})', 'After'], ['Keep', 'Next', 'After']),
+        'preview_timeout': (['Left [Omit](https://slow.test/) Right', f'[Keep]({good})'],
+                            ['Left', 'Right', 'Keep']),
     }[case]
     page = card_first_page
     page.set_content('<iframe width="750" height="500"></iframe>')
@@ -509,6 +529,7 @@ def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_p
             const error = popup.querySelector('#error');
             const confirm = popup.querySelector('[data-log="pog.ok"]');
             window.beforeConfirm = [];
+            window.searches = [];
             function paragraph(section) {
                 const p = document.createElement('p');
                 p.className = 'se-text-paragraph';
@@ -543,12 +564,18 @@ def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_p
                 popup.hidden = false;
             };
             popup.querySelector('.se-popup-oglink-button').onclick = () => {
+                window.searches.push(input.value);
+                if (input.value.startsWith('https://slow.test/')) return;
                 confirm.disabled = input.value.startsWith('https://bad.test/');
                 error.hidden = !confirm.disabled;
             };
             popup.querySelector('.se-popup-close-button').onclick = () => { popup.hidden = true; };
             confirm.onclick = () => {
                 window.beforeConfirm.push(main.innerText);
+                if (input.value.startsWith('https://www.youtube.com/')) {
+                    popup.hidden = true;
+                    return;
+                }
                 const component = main.lastElementChild;
                 component.querySelector('p:last-child').remove();
                 if (!component.querySelector('p')) component.remove();
@@ -575,12 +602,16 @@ def test_card_first_body_in_chromium(editor, monkeypatch, tmp_path, card_first_p
         with pytest.raises(editor.LinkInsertionError, match='1번'):
             editor.input_body(frame, parsed, tmp_path)
     else:
-        urls = [good, next_url] if case in ('consecutive', 'same_label') else [good]
+        urls = [good, next_url] if case in ('consecutive', 'same_label', 'card_timeout') else [good]
         assert editor.input_body(frame, parsed, tmp_path) == urls
         editor.verify_link_cards(frame, urls, draft=True)
     paragraphs = [line.strip() for line in doc.locator('p').all_text_contents() if line.strip()]
     assert paragraphs == expected
     before_confirm = doc.evaluate('window.beforeConfirm')
+    if case.endswith('_timeout'):
+        assert '링크 시간 초과로 건너뜀' in capsys.readouterr().out
+        assert len(doc.evaluate('window.searches')) == len(urls) + 1
+        assert len(before_confirm) == (3 if case == 'card_timeout' else 1)
     assert all('바로가기' not in text and 'Omit' not in text for text in before_confirm)
     if case == 'first':
         assert 'First' not in before_confirm[0]

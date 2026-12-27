@@ -599,6 +599,7 @@ def crawl_multiple_posts(
     keyword: str = None,
     mode: str = "http",
     headless: bool = False,
+    output_dir: Optional[str] = None,
 ) -> Tuple[List[str], str]:
     """
     여러 개의 블로그 포스트를 크롤링
@@ -614,7 +615,8 @@ def crawl_multiple_posts(
     saved_paths: List[str] = []
 
     # 출력 디렉토리: exe/스크립트 위치/result/날짜(YYYYMMDD)/YYYYMMDD_키워드
-    output_dir = get_result_dir(date_included=True, keyword=keyword)
+    if output_dir is None:
+        output_dir = get_result_dir(date_included=True, keyword=keyword)
 
     print(f"\n총 {len(post_urls)}개의 블로그 포스트를 크롤링합니다... (모드: {mode})")
     print(f"저장 폴더: {output_dir}")
@@ -757,6 +759,7 @@ def parse_args():
         action="store_true",
         help="browser 모드에서 헤드리스 Chrome (기본은 창 표시)",
     )
+    p.add_argument("--output-dir", help="수집 결과 저장 폴더")
     return p.parse_args()
 
 
@@ -769,7 +772,7 @@ def main():
             if not u:
                 print("❌ --url 값이 비어 있습니다.")
                 return
-            crawl_multiple_posts([u], keyword=None, mode=args.mode, headless=args.headless)
+            crawl_multiple_posts([u], keyword=None, mode=args.mode, headless=args.headless, output_dir=args.output_dir)
             return
 
         if args.keyword is not None and args.count is not None:
@@ -794,7 +797,7 @@ def main():
         for i, url in enumerate(post_urls, 1):
             print(f"  {i}. {url}")
 
-        crawl_multiple_posts(post_urls, keyword=keyword, mode=args.mode, headless=args.headless)
+        crawl_multiple_posts(post_urls, keyword=keyword, mode=args.mode, headless=args.headless, output_dir=args.output_dir)
 
     except KeyboardInterrupt:
         print("\n\n👋 프로그램을 종료합니다.")

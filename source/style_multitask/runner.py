@@ -32,6 +32,10 @@ def _canceled(event: threading.Event | None) -> bool:
     return event is not None and event.is_set()
 
 
+def new_work_dir() -> Path:
+    return RUNS_ROOT / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+
+
 def _attempt_images(attempt_dir: Path) -> list[Path]:
     """Inventory every attempt image, folding identical originals copied into images/."""
     files = [path for path in attempt_dir.rglob("*") if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS]
@@ -50,8 +54,11 @@ def run_style_pipeline(
     on_review: Callable[[Path], bool] | None = None,
 ) -> dict:
     """Profile the first search hit, then publish only a validated new article."""
-    work_dir = RUNS_ROOT / f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
-    work_dir.mkdir(parents=True, exist_ok=False)
+    work_dir = context.queue_workspace or new_work_dir()
+    if context.queue_workspace is None:
+        work_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        pipeline.create_queue_workspace(context, work_dir)
     context.work_dir = work_dir
     result: dict = {"keyword": context.keyword, "started_at": datetime.now().isoformat(),
                     "workflow_kind": "style", "work_dir": str(work_dir), "steps": {}}

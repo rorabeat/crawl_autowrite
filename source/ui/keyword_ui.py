@@ -46,21 +46,23 @@ _ERRORS = {
     "request": "API 요청 오류",
     "response": "API 응답 오류",
     "page_limit": "조회 한도 도달",
-    "invalid_data": "날짜 또는 링크가 누락된 결과",
+    "invalid_data": "검색 결과 누락 또는 형식 오류",
 }
-_STATUS = {"complete": "완료", "incomplete": "불완전", "error": "실패"}
-_HEADERS = ("선택", "키워드", "월간 검색량", "상위 10개 직접 경쟁", "7일 발행", "30일 발행", "경쟁률",
-            "7일 제목 일치", "30일 제목 일치")
+_STATUS = {"complete": "완료", "incomplete": "불완전", "error": "실패", "unmeasured": "후보"}
+_HEADERS = ("선택", "키워드", "월간 검색량", "30일 제목 일치", "제목 일치 경쟁률")
 _KEY_ROLE = Qt.ItemDataRole.UserRole
+_LEGACY = "analyze"
+_DISCOVER = "discover"
+_MEASURE = "measure"
 
 
 class KeywordWorker(QThread):
     result_ready = Signal(int, object)
-    direct_ready = Signal(int, str, int, int, int)
     progress = Signal(int, int, int)
     stage = Signal(int, str)
 
-    def __init__(self, run_id, term, values, maximum_volume, ai_model, parent, *, guidance=""):
+    def __init__(self, run_id, term, values, maximum_volume, ai_model, parent, *, guidance="",
+                 mode=_LEGACY, selection=()):
         super().__init__(parent)
         self.run_id = run_id
         self.term = term
@@ -68,25 +70,44 @@ class KeywordWorker(QThread):
         self.maximum_volume = maximum_volume
         self.ai_model = ai_model
         self.guidance = guidance
+        self.mode = mode
+        self.selection = selection
         self.cancel_event = Event()
         self.error = ""
 
     def run(self):
         try:
+            signals = {
+                "on_result": lambda result: self.result_ready.emit(self.run_id, result),
+                "on_progress": lambda done, total: self.progress.emit(self.run_id, done, total),
+            }
+            if self.mode == _MEASURE:
+                analysis.measure_candidates(self.selection, self._values["search"], self.cancel_event, **signals)
+                return
             candidates = None
             if self.ai_model:
-                candidates = ai.generate_candidates(self.term, self.ai_model, self.cancel_event,
-                                                    guidance=self.guidance)
-                self.stage.emit(self.run_id, f"AI 후보 {len(candidates)}개 · 월간 검색량 확인 중")
-            results = analysis.analyze(
-                self.term, self._values["search"], self._values["ad"], self.cancel_event,
-                on_result=lambda result: self.result_ready.emit(self.run_id, result),
-                on_progress=lambda done, total: self.progress.emit(self.run_id, done, total),
-                maximum_volume=self.maximum_volume,
-                candidates=candidates,
-            )
-            if results and not self.cancel_event.is_set():
-                self._measure_competition(results)
+                try:
+                    candidates = ai.generate_candidates(self.term, self.ai_model, self.cancel_event,
+                                                        guidance=self.guidance)
+                except ai.CandidateGenerationError as exc:
+                    if self.mode != _DISCOVER:
+                        raise
+                    self.stage.emit(self.run_id, f"AI 후보 생성 실패 · {exc}")
+                else:
+                    self.stage.emit(self.run_id, f"AI 후보 {len(candidates)}개 · 월간 검색량 확인 중")
+            if self.cancel_event.is_set():
+                return
+            if self.mode == _DISCOVER:
+                analysis.discover(
+                    self.term, self._values["ad"], self.cancel_event, **signals,
+                    on_notice=lambda message: self.stage.emit(self.run_id, message),
+                    maximum_volume=self.maximum_volume, extra_candidates=candidates,
+                )
+            else:
+                analysis.analyze(
+                    self.term, self._values["search"], self._values["ad"], self.cancel_event, **signals,
+                    maximum_volume=self.maximum_volume, candidates=candidates,
+                )
         except ApiError as exc:
             if exc.kind == "cancelled":
                 self.cancel_event.set()
@@ -98,49 +119,6 @@ class KeywordWorker(QThread):
             self.error = "키워드 분석 오류"
         finally:
             self._values.clear()
-
-    def _measure_competition(self, results):
-        search = self._values["search"]
-        model = self.ai_model or ai.DEFAULT_MODEL
-        batch_size = 10
-        reported_search_error = False
-        for start in range(0, len(results), batch_size):
-            self.stage.emit(self.run_id, f"상위 10개 직접 경쟁 확인 중 · {start}/{len(results)}개 처리")
-            groups = []
-            keys = []
-            for result in results[start:start + batch_size]:
-                if self.cancel_event.is_set():
-                    return
-                try:
-                    posts = analysis.top_blog_snippets(result.keyword, search, self.cancel_event)
-                except ApiError as exc:
-                    if exc.kind == "cancelled":
-                        raise
-                    if not reported_search_error:
-                        reason = _ERRORS.get(exc.kind, "API 조회 오류")
-                        self.stage.emit(self.run_id, f"직접 경쟁 검색 실패 · {result.keyword} · {reason}")
-                        reported_search_error = True
-                    if exc.kind == "authentication":
-                        return
-                    continue
-                if not posts:
-                    self.direct_ready.emit(self.run_id, result.key, 0, 0, 0)
-                    continue
-                keys.append(result.key)
-                groups.append({"keyword": result.keyword, "posts": posts})
-            if not groups or self.cancel_event.is_set():
-                continue
-            try:
-                labels = ai.classify_competitors(groups, model, self.cancel_event)
-            except ai.CandidateGenerationError as exc:
-                self.stage.emit(self.run_id, f"직접 경쟁 미확인 · {exc}")
-                return
-            if self.cancel_event.is_set():
-                return
-            for key, group, row in zip(keys, groups, labels):
-                checked = [label if post["title"] or post["description"] else "unclear"
-                           for label, post in zip(row, group["posts"])]
-                self.direct_ready.emit(self.run_id, key, checked.count("direct"), len(checked), checked.count("unclear"))
 
 
 def _search_label(value):
@@ -174,55 +152,36 @@ def _monthly_detail(result):
     return counts
 
 
-def _count_label(value, exact, status):
-    if status == "error" or value is None:
-        return "미확인"
-    return f"{value:,}" if exact else f"{value:,} 이상"
-
-
-def _title_cell(value, exact, status):
-    label = _count_label(value, exact, status)
-    if status == "error" or value is None:
-        return label, None
-    return (label if exact else f"{label} · 판정 보류"), value
-
-
-def _direct_cell(result):
-    if result.direct_sample is None:
+def _title_cell(result):
+    if result.status == "unmeasured":
+        return "미조회", None
+    if result.status == "error" or (result.blog_sample_limit is not None and result.status != "complete"):
         return "미확인", None
-    if result.direct_sample and result.direct_sample == result.direct_unclear:
-        return "미확인", None
-    label = f"{result.direct_count}/{result.direct_sample}"
-    rate = result.direct_count / result.direct_sample if result.direct_sample else None
-    return label, rate
+    value = result.title_count_30
+    return _search_label(value), value
 
 
-def _direct_detail(result):
-    label, _ = _direct_cell(result)
-    if result.direct_sample is None:
-        return "직접 경쟁 미확인"
-    if not result.direct_sample:
-        return "직접 경쟁 0/0 · 정확도순 검색 결과 없음"
-    if result.direct_sample == result.direct_unclear:
-        return f"직접 경쟁 미확인 · 상위 {result.direct_sample}건 모두 제목·요약 자료 부족"
-    detail = f"직접 경쟁 {label} · 정확도순 제목과 요약 기준"
-    if result.direct_unclear:
-        detail += f" · 자료 부족 {result.direct_unclear}건"
-    return detail
+def _blog_scope(result):
+    if result.status == "unmeasured":
+        return "블로그 미조회"
+    if result.blog_sample_limit is not None:
+        return f"최신순 첫 페이지(최대 {result.blog_sample_limit}건)"
+    return "기존 기간 조회" if result.title_exact_30 else "기존 기간 조회 · 확인된 건수"
+
+
+def _needs_measurement(result):
+    return result.status == "unmeasured" or (
+        bool(result.discovery_sources) and result.status in ("error", "incomplete")
+    )
 
 
 def _metric_cells(result):
     rate = result.competition
+    rate_label = "미조회" if result.status == "unmeasured" else "미확인"
     return (
         _monthly_cell(result),
-        _direct_cell(result),
-        (_count_label(result.count_7, result.exact_7, result.status),
-         result.count_7 if result.status != "error" else None),
-        (_count_label(result.count_30, result.exact_30, result.status),
-         result.count_30 if result.status != "error" else None),
-        (f"{rate:.2f}%" if rate is not None else "미확인", rate),
-        _title_cell(result.title_count_7, result.title_exact_7, result.status),
-        _title_cell(result.title_count_30, result.title_exact_30, result.status),
+        _title_cell(result),
+        (f"{rate:.2f}%" if rate is not None else rate_label, rate),
     )
 
 
@@ -236,11 +195,11 @@ def _csv_cell(value):
 def write_csv(path, results):
     with open(path, "w", encoding="utf-8-sig", newline="") as output:
         writer = csv.writer(output)
-        writer.writerow((*_HEADERS[1:], "직접 경쟁 자료 부족", "PC 검색량", "모바일 검색량", "조회 시각", "상태", "사유"))
+        writer.writerow((*_HEADERS[1:], "집계 범위", "PC 검색량", "모바일 검색량", "조회 시각", "상태", "사유"))
         for result in results:
             values = (
                 result.keyword, *(label for label, _value in _metric_cells(result)),
-                result.direct_unclear if result.direct_sample is not None else "",
+                _blog_scope(result),
                 _search_label(result.pc), _search_label(result.mobile), result.checked_at,
                 _STATUS.get(result.status, "미확인"), _ERRORS.get(result.error, ""),
             )
@@ -286,7 +245,10 @@ class KeywordPage(QWidget):
         self.term_edit.setAccessibleName("대표 키워드 일괄 입력")
         self.term_edit.setFixedHeight(self.term_edit.fontMetrics().lineSpacing() * 3 + 16)
         self.term_edit.setTabChangesFocus(True)
-        self.start_button = QPushButton("연관 키워드 분석")
+        self.discover_button = QPushButton("연관 키워드 확장")
+        self.discover_button.setToolTip("네이버 자동완성과 검색광고로 후보를 모으고 월간 검색량을 표시합니다.")
+        self.start_button = QPushButton("연관 키워드 바로 분석")
+        self.start_button.setToolTip("후보를 고르는 단계 없이 검색광고 연관어를 바로 분석합니다.")
         self.stop_button = QPushButton("중지")
         self.stop_button.setEnabled(False)
         self.resume_button = QPushButton("대기 키워드 분석 시작")
@@ -320,11 +282,13 @@ class KeywordPage(QWidget):
         self.ai_guidance.setFixedHeight(self.ai_guidance.fontMetrics().lineSpacing() * 3 + 16)
         self.ai_guidance.setTabChangesFocus(True)
         search = QGridLayout()
-        search.addWidget(self.term_edit, 0, 0, 3, 1)
-        search.addWidget(self.start_button, 0, 1)
-        search.addWidget(self.stop_button, 1, 1)
-        search.addWidget(self.resume_button, 2, 1)
+        search.addWidget(self.term_edit, 0, 0, 4, 1)
+        search.addWidget(self.discover_button, 0, 1)
+        search.addWidget(self.start_button, 1, 1)
+        search.addWidget(self.stop_button, 2, 1)
+        search.addWidget(self.resume_button, 3, 1)
         search.setColumnStretch(0, 1)
+        self.discover_button.clicked.connect(self.start_discovery)
         self.start_button.clicked.connect(self.start_analysis)
         self.stop_button.clicked.connect(self.cancel_analysis)
         self.resume_button.clicked.connect(self._resume_analysis)
@@ -333,7 +297,7 @@ class KeywordPage(QWidget):
         self.maximum_volume = QSpinBox()
         self.maximum_volume.setSpecialValueText("제한 없음")
         self.maximum_volume.setKeyboardTracking(False)
-        self.maximum_volume.setToolTip("PC와 모바일 월간 검색량 합계가 이 값을 넘으면 발행량 조회를 건너뜁니다. 0은 제한 없음입니다.")
+        self.maximum_volume.setToolTip("PC와 모바일 월간 검색량 합계가 이 값을 넘으면 제목 일치 조회를 건너뜁니다. 0은 제한 없음입니다.")
         self.maximum_publications = QSpinBox()
         self.maximum_competition = QDoubleSpinBox()
         self.only_matching = QCheckBox("조건 충족만")
@@ -341,7 +305,7 @@ class KeywordPage(QWidget):
         for column, (label, spin, value) in enumerate((
             ("월간 검색량 이상", self.minimum_volume, 1_000),
             ("월간 검색량 이하", self.maximum_volume, preferences.maximum_monthly_volume),
-            ("30일 발행량 이하", self.maximum_publications, 100),
+            ("30일 제목 일치 이하", self.maximum_publications, 100),
             ("경쟁률 이하", self.maximum_competition, 5),
         )):
             heading = QLabel(label)
@@ -353,6 +317,7 @@ class KeywordPage(QWidget):
             filters.addWidget(spin, 1, column)
         self.maximum_volume.valueChanged.connect(self._save_preferences)
         self.maximum_competition.setSuffix("%")
+        self.maximum_competition.setToolTip("30일 제목 일치 건수를 월간 검색량으로 나눈 비율입니다.")
         self.only_matching.setChecked(True)
         self.only_matching.toggled.connect(self._render)
         filters.addWidget(self.only_matching, 2, 0, 1, 4)
@@ -365,16 +330,21 @@ class KeywordPage(QWidget):
         selection.addWidget(self.select_all)
         selection.addStretch()
         selection.addWidget(self.count_label)
+        sample_note = QLabel(
+            f"후보를 선택해 분석하면 블로그 최신순 {analysis.BLOG_SAMPLE_LIMIT}건에서 30일 제목 일치를 셉니다. "
+            "분석 전이거나 조회에 실패한 후보도 표시됩니다."
+        )
+        sample_note.setWordWrap(True)
         self.table = QTableWidget(0, len(_HEADERS))
         self.table.setHorizontalHeaderLabels(_HEADERS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.table.verticalHeader().hide()
-        for column, width in enumerate((50, 184, 105, 132, 93, 93, 93, 128, 128)):
+        for column, width in enumerate((50, 184, 105, 128, 128)):
             self.table.setColumnWidth(column, width)
         self.table.setSortingEnabled(True)
-        self.table.sortItems(6, Qt.SortOrder.AscendingOrder)
+        self.table.sortItems(4, Qt.SortOrder.AscendingOrder)
         self.table.itemChanged.connect(self._change_selection)
         self.table.currentCellChanged.connect(self._show_details)
         self.details = QLabel()
@@ -384,16 +354,19 @@ class KeywordPage(QWidget):
         self.feedback = QLabel()
         self.feedback.setWordWrap(True)
         self.feedback.setTextFormat(Qt.TextFormat.PlainText)
+        self.measure_button = QPushButton("선택 후보 분석")
         self.save_button = QPushButton("선택 저장")
         self.queue_button = QPushButton("글쓰기 대기열에 추가")
         self.csv_button = QPushButton("CSV 저장")
+        self.measure_button.clicked.connect(self.measure_selection)
         self.save_button.clicked.connect(self._save_or_delete)
         self.queue_button.clicked.connect(self._queue_selected)
         self.csv_button.clicked.connect(self._export_csv)
         actions = QGridLayout()
-        actions.addWidget(self.save_button, 0, 0)
-        actions.addWidget(self.queue_button, 0, 1)
-        actions.addWidget(self.csv_button, 0, 2)
+        actions.addWidget(self.measure_button, 0, 0)
+        actions.addWidget(self.save_button, 0, 1)
+        actions.addWidget(self.queue_button, 0, 2)
+        actions.addWidget(self.csv_button, 0, 3)
 
         content = QWidget()
         content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -404,6 +377,7 @@ class KeywordPage(QWidget):
         left.addLayout(candidate_options)
         left.addWidget(self.ai_guidance)
         left.addLayout(filters)
+        left.addWidget(sample_note)
         left.addLayout(selection)
         left.addWidget(self.table, 1)
         left.addWidget(self.details)
@@ -467,14 +441,16 @@ class KeywordPage(QWidget):
         self.ai_guidance.setVisible(enabled)
         self.ai_guidance.setEnabled(enabled and idle)
         if not idle or self._pending_terms:
-            self.start_button.setText("대기열에 추가")
+            self.discover_button.setText("확장 대기열에 추가")
+            self.start_button.setText("분석 대기열에 추가")
         else:
-            self.start_button.setText("AI 키워드 분석" if enabled else "연관 키워드 분석")
+            self.discover_button.setText("연관 키워드 확장")
+            self.start_button.setText("AI 키워드 바로 분석" if enabled else "연관 키워드 바로 분석")
 
     def _update_pending(self):
         count = len(self._pending_terms)
         self.pending_label.setText(f"대기 중인 대표 키워드 · {count}개")
-        self.pending_list.setPlainText("\n".join(self._pending_terms))
+        self.pending_list.setPlainText("\n".join(term for term, _mode in self._pending_terms))
         self.pending_panel.setVisible(bool(count))
         self.resume_button.setVisible(bool(count) and self._worker is None)
         self._update_ai_controls()
@@ -491,8 +467,14 @@ class KeywordPage(QWidget):
             self.feedback.setText("키워드 분석 설정을 파일에 저장하지 못했습니다.")
 
     def start_analysis(self):
-        existing = {analysis.normalize(term) for term in self._pending_terms}
-        if self._worker is not None:
+        self._submit_terms(_LEGACY)
+
+    def start_discovery(self):
+        self._submit_terms(_DISCOVER)
+
+    def _submit_terms(self, mode):
+        existing = {analysis.normalize(term) for term, _mode in self._pending_terms}
+        if self._worker is not None and self._worker.mode != _MEASURE:
             existing.add(analysis.normalize(self._worker.term))
         terms = []
         for line in self.term_edit.toPlainText().replace(",", "\n").splitlines():
@@ -506,13 +488,13 @@ class KeywordPage(QWidget):
             self.term_edit.setFocus()
             return
         start_now = self._worker is None and not self._pending_terms
-        values = self._analysis_values() if start_now else None
+        values = self._analysis_values(mode) if start_now else None
         if start_now and values is None:
             return
         if self._saved_mode:
             self.discovery_requested.emit()
             self.set_saved_mode(False)
-        self._pending_terms.extend(terms)
+        self._pending_terms.extend((term, mode) for term in terms)
         self.term_edit.clear()
         self.feedback.clear()
         if not start_now:
@@ -524,19 +506,20 @@ class KeywordPage(QWidget):
         self.progress_log.clear()
         self._start_next(values)
 
-    def _analysis_values(self):
+    def _analysis_values(self, mode=_LEGACY):
         maximum_volume = self.maximum_volume.value()
-        if self.only_matching.isChecked() and 0 < maximum_volume < self.minimum_volume.value():
+        if mode == _LEGACY and self.only_matching.isChecked() and 0 < maximum_volume < self.minimum_volume.value():
             self.feedback.setText("월간 검색량 상한은 최솟값 이상으로 설정하세요.")
             self.maximum_volume.setFocus()
             return
+        services = {_DISCOVER: ("ad",), _MEASURE: ("search",)}.get(mode, tuple(_API_FIELDS))
         values = {}
         missing = []
         try:
-            for service, fields in _API_FIELDS.items():
+            for service in services:
                 stored = credentials.load_credentials(service)
                 if stored:
-                    values[service] = dict(zip(fields, stored))
+                    values[service] = dict(zip(_API_FIELDS[service], stored))
                 else:
                     missing.append(_SERVICES[service])
         except Exception:
@@ -549,7 +532,7 @@ class KeywordPage(QWidget):
 
     def _resume_analysis(self):
         if self._worker is None and self._pending_terms:
-            values = self._analysis_values()
+            values = self._analysis_values(self._pending_terms[0][1])
             if values is None:
                 return
             if self._saved_mode:
@@ -558,30 +541,50 @@ class KeywordPage(QWidget):
             self._start_next(values)
 
     def _start_next(self, values=None):
+        term, mode = self._pending_terms[0]
         if values is None:
-            values = self._analysis_values()
+            values = self._analysis_values(mode)
             if values is None:
                 self._update_pending()
                 return
+        self._pending_terms.popleft()
+        model = self.ai_model.currentText() if self.ai_enabled.isChecked() else None
+        guidance = self.ai_guidance.toPlainText() if model else ""
+        if mode == _DISCOVER:
+            status = "검색광고 연관어 및 자동완성 조회 중"
+        else:
+            status = f"AI 키워드 후보 생성 중 · {model}" if model else "연관 키워드 조회 중"
+        self._start_worker(term, values, status, mode=mode, model=model, guidance=guidance)
+
+    def measure_selection(self):
+        if self._worker is not None or self._saved_mode:
+            return
+        candidates = [result for result in self._selected() if _needs_measurement(result)]
+        if not candidates:
+            return
+        values = self._analysis_values(_MEASURE)
+        if values is not None:
+            self._start_worker("선택 후보", values, "블로그 제목 일치 조회 중",
+                               mode=_MEASURE, selection=candidates)
+
+    def _start_worker(self, term, values, status, *, mode, model=None, guidance="", selection=()):
         self.feedback.clear()
         self._run_id += 1
         self._current_counts.clear()
-        term = self._pending_terms.popleft()
-        model = self.ai_model.currentText() if self.ai_enabled.isChecked() else None
-        guidance = self.ai_guidance.toPlainText() if model else ""
-        worker = KeywordWorker(self._run_id, term, values, self.maximum_volume.value(), model, self, guidance=guidance)
+        worker = KeywordWorker(self._run_id, term, values, self.maximum_volume.value(), model, self,
+                               guidance=guidance, mode=mode, selection=selection)
         self._worker = worker
         worker.result_ready.connect(self._accept_result)
-        worker.direct_ready.connect(self._accept_direct_competition)
         worker.progress.connect(self._progress)
         worker.stage.connect(self._stage)
         worker.finished.connect(self._finish)
         self.maximum_volume.setEnabled(False)
         self._update_pending()
+        self._update_selection()
         self.stop_button.setEnabled(True)
         self.progress_bar.setFormat("%v / %m개")
         self.progress_bar.setRange(0, 0)
-        self._set_status(f"AI 키워드 후보 생성 중 · {model}" if model else "연관 키워드 조회 중")
+        self._set_status(status)
         worker.start()
 
     def active_worker(self):
@@ -617,17 +620,6 @@ class KeywordPage(QWidget):
             if not self._saved_mode and not self._refresh_timer.isActive():
                 self._refresh_timer.start()
 
-    @Slot(int, str, int, int, int)
-    def _accept_direct_competition(self, run_id, key, count, sample, unclear):
-        if self._worker is not None and run_id == self._run_id:
-            result = self._results.get(key)
-            if result is not None:
-                result.direct_count = count
-                result.direct_sample = sample
-                result.direct_unclear = unclear
-                if not self._saved_mode and not self._refresh_timer.isActive():
-                    self._refresh_timer.start()
-
     @Slot(int, int, int)
     def _progress(self, run_id, done, total):
         if self._worker is None or run_id != self._run_id:
@@ -637,7 +629,10 @@ class KeywordPage(QWidget):
         if not total:
             self.progress_bar.setFormat("0 / 0개")
         elif not done and not self._worker.cancel_event.is_set():
-            self._set_status(f"검색량 및 발행량 조회 중 · {total}개")
+            label = {_DISCOVER: "후보 등록 중", _MEASURE: "제목 일치 조회 중"}.get(
+                self._worker.mode, "검색량 및 제목 일치 조회 중"
+            )
+            self._set_status(f"{label} · {total}개")
 
     @Slot()
     def _finish(self):
@@ -657,6 +652,8 @@ class KeywordPage(QWidget):
             status = f"분석 실패 · {worker.error}"
         elif not count:
             status = "월간 검색량 상한 이내의 후보가 없습니다." if worker.maximum_volume else "결과 없음"
+        elif worker.mode == _DISCOVER:
+            status = f"확장 완료 · {count}개 후보 · 분석할 후보를 선택하세요."
         else:
             errors = self._current_counts["error"]
             incomplete = self._current_counts["incomplete"]
@@ -673,7 +670,7 @@ class KeywordPage(QWidget):
         self._refresh_timer.stop()
         self._render()
         worker.deleteLater()
-        if self._pending_terms and not cancelled:
+        if self._pending_terms and not cancelled and worker.mode != _MEASURE:
             self._start_next()
         if self._worker is None:
             self.analysis_finished.emit()
@@ -682,14 +679,16 @@ class KeywordPage(QWidget):
         return self._saved_results if self._saved_mode else self._results
 
     def _matches(self, result):
-        if not self.only_matching.isChecked():
+        if _needs_measurement(result) or not self.only_matching.isChecked():
             return True
         lower, upper = result.monthly_bounds
+        publications = result.competition_publications
         rate = result.competition_upper_bound
         maximum_volume = self.maximum_volume.value()
-        return (upper is not None and rate is not None and lower >= self.minimum_volume.value()
+        return (upper is not None and publications is not None and rate is not None
+                and lower >= self.minimum_volume.value()
                 and (not maximum_volume or upper <= maximum_volume)
-                and result.count_30 <= self.maximum_publications.value()
+                and publications <= self.maximum_publications.value()
                 and rate <= self.maximum_competition.value())
 
     def _render(self):
@@ -716,8 +715,8 @@ class KeywordPage(QWidget):
                     if column == 2:
                         metric.setToolTip(_monthly_detail(result))
                     elif column == 3:
-                        metric.setToolTip(_direct_detail(result))
-                    elif column == 6 and value is None:
+                        metric.setToolTip(_blog_scope(result))
+                    elif column == 4 and value is None:
                         upper_rate = result.competition_upper_bound
                         if upper_rate is not None:
                             metric.setToolTip(f"월간 검색량 범위로 계산한 경쟁률 상한 · {upper_rate:.2f}%")
@@ -744,8 +743,13 @@ class KeywordPage(QWidget):
                 Qt.CheckState.Checked if selected == rows else Qt.CheckState.PartiallyChecked
             )
         self.select_all.setEnabled(bool(rows))
-        self.save_button.setEnabled(bool(selected))
-        self.queue_button.setEnabled(bool(selected))
+        checked = self._selected()
+        self.measure_button.setVisible(not self._saved_mode)
+        self.measure_button.setEnabled(self._worker is None and any(_needs_measurement(result) for result in checked))
+        self.save_button.setEnabled(bool(checked) if self._saved_mode else any(
+            result.status != "error" and not _needs_measurement(result) for result in checked
+        ))
+        self.queue_button.setEnabled(any(result.status == "complete" for result in checked))
         self.csv_button.setEnabled(bool(rows))
 
     def _change_selection(self, item):
@@ -770,12 +774,11 @@ class KeywordPage(QWidget):
 
     @staticmethod
     def _detail_text(result):
-        title_7, _ = _title_cell(result.title_count_7, result.title_exact_7, result.status)
-        title_30, _ = _title_cell(result.title_count_30, result.title_exact_30, result.status)
+        title_30, _ = _title_cell(result)
         values = [
             _monthly_detail(result),
-            _direct_detail(result),
-            f"제목 일치 7일 {title_7} / 30일 {title_30}",
+            "후보 출처 " + ", ".join(result.discovery_sources) if result.discovery_sources else "",
+            f"30일 제목 일치 {title_30} ({_blog_scope(result)})",
             f"조회 {result.checked_at}" if result.checked_at else "",
             _STATUS.get(result.status, ""),
             _ERRORS.get(result.error, ""),
@@ -789,6 +792,8 @@ class KeywordPage(QWidget):
 
     def _save_or_delete(self):
         selected = self._selected()
+        if not self._saved_mode:
+            selected = [result for result in selected if result.status != "error" and not _needs_measurement(result)]
         if not selected:
             return
         try:
@@ -810,7 +815,7 @@ class KeywordPage(QWidget):
         self._render()
 
     def _queue_selected(self):
-        selected = self._selected()
+        selected = [result for result in self._selected() if result.status == "complete"]
         if not selected:
             return
         result = self._enqueue_keywords([row.keyword for row in selected])

@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QIODevice, Qt, QObject, QPointF, QRectF, QSignalBlocker, QThread, QTimer, QUrl, Signal, SignalInstance
@@ -2184,10 +2184,9 @@ class PipelineWorker(QThread):
     finished_signal = Signal(dict)
     review_requested = Signal(object)
 
-    def __init__(self, context: PipelineContext, parent: QWidget | None = None, *, auto_retry=False) -> None:
+    def __init__(self, context: PipelineContext, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.context = context
-        self.auto_retry = auto_retry
         # 진행 중 작업 삭제 기능(사용자 요청)의 취소 신호. cancel()이 set()하면
         # pipeline.run_pipeline이 다음 폴링 시점(늦어도 0.5초 이내)에 현재 서브프로세스를
         # 강제 종료하고 남은 단계를 모두 "canceled"로 표시한다.
@@ -2219,6 +2218,11 @@ class PipelineWorker(QThread):
     def run(self) -> None:
         try:
             self._run_with_account()
+        except Exception as exc:
+            logger.exception("대기열 작업 실행 실패")
+            step = getattr(self, '_active_step', 'generate')
+            self.finished_signal.emit({"keyword": self.context.keyword, "steps": {
+                step: {"status": "failed", "error": str(exc)}}})
         finally:
             pipeline.clear_account_snapshot()
 
@@ -2229,11 +2233,10 @@ class PipelineWorker(QThread):
                 "generate": {"status": "canceled"}, "publish": {"status": "skipped"}}})
             return
         self.step_signal.emit("login", "manual")
-        if self.auto_retry:
-            logger.info("기존 초안으로 네이버 임시저장을 자동 재시도합니다.")
-        else:
-            logger.info("글 생성 시작: 계정 확인 없이 진행합니다. 최종 발행은 Chrome의 현재 계정을 사용하세요.")
+        logger.info("글 생성 시작: 계정 확인 없이 진행합니다. 최종 발행은 Chrome의 현재 계정을 사용하세요.")
         def report_step(name: str, status: str) -> None:
+            if status == "running":
+                self._active_step = name
             # Style runs validate their final root-level Markdown before publish.
             if self.context.workflow_kind == "style" and name == "publish" and status == "running" and self.context.work_dir:
                 work_dir = Path(self.context.work_dir)
@@ -2247,7 +2250,7 @@ class PipelineWorker(QThread):
             self.step_signal.emit(name, status)
 
         resumed = pipeline.resume_completed_draft(
-            self.context, report_step, self.cancel_event, self.request_review, auto_retry=self.auto_retry)
+            self.context, report_step, self.cancel_event, self.request_review)
         if resumed is not None:
             self.finished_signal.emit(resumed)
             return
@@ -2256,10 +2259,6 @@ class PipelineWorker(QThread):
             self.finished_signal.emit({"keyword": self.context.keyword,
                                        "steps": {"publish": {"status": "failed", "error": error}}})
             return
-        if self.context.resume_work_dir is not None:
-            # An incomplete generation cannot be resumed safely. Start a new
-            # isolated run, leaving all files from the interrupted run intact.
-            logger.info("완성된 초안 복원 지점이 없어 기존 파일을 보존하고 새 작업으로 다시 시작합니다.")
         if self.context.workflow_kind == "style":
             try:
                 from source.style_multitask.runner import run_style_pipeline
@@ -2322,27 +2321,27 @@ class QueuedJob:
     label: str
     context: PipelineContext
     status: str = "대기"  # 대기 -> 진행중 -> 완료/실패
+    task_id: str = field(default_factory=pipeline.new_task_id)
+    attempt_count: int = 0
+    attempt_running: bool = False
+    retry_kind: str = ""
 
 
 _PUBLISH_QUEUE_LABELS = {
-    'retry': '초안 준비됨 · 임시저장 재시도',
     'editor': '작성 탭 확인 · 기존 초안 있음',
     'unknown': '저장 여부 확인 필요',
     'missing': '초안 파일 확인 필요',
+    'cleanup': '작업 폴더 정리 필요',
 }
+_QUEUE_MAX_ATTEMPTS = 3
 
 
 def _job_to_task_item(job: QueuedJob) -> TaskItem:
-    """QueuedJob을 queue_state.json 저장용 TaskItem으로 변환한다.
-
-    PipelineContext의 work_dir/reuse_work_dir(Path, 실행 시점에만 정해짐)는
-    TaskItem에 없는 필드라 자연히 버려진다 — 복원된 작업은 항상 새 작업 폴더로
-    처음부터 다시 시작하며, 이는 TaskItem의 기존 설계와 같다(pipeline.TaskItem
-    docstring 참조).
-    """
+    """Persist the job identity, attempt, settings, and workspace for recovery."""
     ctx = job.context
+    work_dir = ctx.queue_workspace or ctx.work_dir or ctx.resume_work_dir
     return TaskItem(
-        task_id=pipeline.new_task_id(),
+        task_id=job.task_id,
         label=job.label,
         keyword=ctx.keyword,
         workflow_kind=ctx.workflow_kind,
@@ -2361,10 +2360,13 @@ def _job_to_task_item(job: QueuedJob) -> TaskItem:
         image_prompt_name=ctx.image_prompt_name,
         ai_model=ctx.ai_model,
         account_id=ctx.account_id,
-        resume_work_dir=str(ctx.work_dir or ctx.resume_work_dir) if (ctx.work_dir or ctx.resume_work_dir) else None,
+        resume_work_dir=str(work_dir) if work_dir else None,
         resume_only=ctx.resume_only,
         reuse_work_dir=str(ctx.reuse_work_dir) if ctx.reuse_work_dir else None,
         checkpoint_id=ctx.checkpoint_id,
+        attempt_count=job.attempt_count,
+        attempt_running=job.attempt_running,
+        retry_kind=job.retry_kind,
     )
 
 
@@ -2438,21 +2440,44 @@ class JobQueueManager(QObject):
         known = {task.checkpoint_id for task in saved}
         imported = [task for task in pipeline.recoverable_tasks() if task.checkpoint_id not in known]
         queue_changed = bool(imported)
-        for task in [*saved, *imported]:
+        # Restore existing waiters ahead of any interrupted attempts.
+        for task in sorted([*saved, *imported], key=lambda task: task.attempt_running):
             context = task.to_pipeline_context()
-            job = QueuedJob(self._next_id, task.label, context)
+            job = QueuedJob(self._next_id, task.label, context, task_id=task.task_id,
+                            attempt_count=task.attempt_count, attempt_running=task.attempt_running,
+                            retry_kind=task.retry_kind)
+            self._next_id += 1
             checkpoint = pipeline.load_resume_checkpoint(context)
-            if checkpoint is not None:
-                if (pipeline.dismissed_checkpoint(context, checkpoint[0]).exists()
-                        or pipeline.publish_recovery_state(*checkpoint) == 'saved'):
+            work_dir = context.resume_work_dir
+            if work_dir is not None and pipeline.dismissed_checkpoint(context, work_dir).exists():
+                queue_changed = True
+                continue
+            previous = pipeline.read_work_result(work_dir) if work_dir is not None else {}
+            if task.retry_kind == 'cleanup':
+                self._schedule_retry(job, previous)
+                queue_changed = True
+            elif checkpoint is not None:
+                state = pipeline.publish_recovery_state(*checkpoint, previous)
+                if state == 'saved':
                     queue_changed = True
                     continue
-                self._park_completed_draft(job, checkpoint)
-            elif context.resume_only:
+                if self._can_restart_from_checkpoint(job, checkpoint, state):
+                    self._schedule_retry(job, previous)
+                    queue_changed = True
+                else:
+                    self._park_completed_draft(job, checkpoint)
+            elif previous.get('steps', {}).get('publish', {}).get('status') == 'success':
+                queue_changed = True
+                continue
+            elif (pipeline.publish_outcome_unknown(previous.get('steps', {}).get('publish', {}))
+                  or work_dir is not None and pipeline.has_publish_recovery_markers(work_dir)):
                 self._park_missing_draft(job)
+            elif context.resume_only or task.attempt_running or task.retry_kind:
+                self._schedule_retry(job, previous)
+                queue_changed = True
+                continue
             else:
                 self._pending.append(job)
-            self._next_id += 1
         if queue_changed:
             self._persist()
         if saved or imported:
@@ -2465,6 +2490,54 @@ class JobQueueManager(QObject):
         state = pipeline.publish_recovery_state(work_dir, draft, result)
         job.status = _PUBLISH_QUEUE_LABELS.get(state, '확인 필요')
         self._reviews[job.job_id] = {'job': job, 'worker': None, 'path': draft, 'recovery': state}
+
+    @staticmethod
+    def _can_restart_from_checkpoint(job: QueuedJob, checkpoint, state: str) -> bool:
+        work_dir, draft = checkpoint
+        # The current publisher writes a save intent before clicking Save.
+        # An editor marker on its own records a failure before that click.
+        return state == 'retry' or (
+            state == 'editor' and pipeline.owns_queue_workspace(job.context, work_dir)
+            and pipeline._publish_markers(work_dir, draft)[2].is_file()
+        )
+
+    def _schedule_retry(self, job: QueuedJob, result: dict) -> None:
+        """Discard the failed attempt, then put a fresh run at the end of the queue."""
+        context = job.context
+        work_dir = context.work_dir or context.resume_work_dir
+        job.attempt_running = False
+        if work_dir is not None and work_dir.is_dir():
+            try:
+                pipeline.discard_queue_workspace(context, work_dir)
+            except OSError:
+                logger.exception('실패한 작업 폴더를 정리하지 못했습니다: %s', work_dir)
+                job.retry_kind = 'cleanup'
+                job.status = _PUBLISH_QUEUE_LABELS['cleanup']
+                self._reviews[job.job_id] = {'job': job, 'worker': None, 'path': None, 'recovery': 'cleanup'}
+                return
+        context.work_dir = context.resume_work_dir = context.queue_workspace = None
+        context.resume_only = False
+        context.reuse_work_dir = None
+        context.use_crawling = True
+        if job.attempt_count >= _QUEUE_MAX_ATTEMPTS:
+            job.status = '최종 실패 · 재시도 한도 도달'
+            logger.warning('작업 #%s %s을(를) %s회 시도 후 종료했습니다. 결과=%s',
+                           job.job_id, job.label, job.attempt_count, result.get('steps', {}))
+            return
+        job.retry_kind = 'full'
+        job.status = '정보 수집부터 재시도'
+        self._pending.append(job)
+
+    def restart_review_job(self, job_id: int) -> bool:
+        entry = self._reviews.get(job_id)
+        if entry is None or entry['worker'] is not None or entry.get('recovery') not in ('cleanup', 'editor'):
+            return False
+        del self._reviews[job_id]
+        self._schedule_retry(entry['job'], {})
+        self._persist()
+        self.changed.emit()
+        self._start_next_if_idle()
+        return True
 
     def _park_missing_draft(self, job: QueuedJob) -> None:
         job.status = _PUBLISH_QUEUE_LABELS['missing']
@@ -2484,11 +2557,14 @@ class JobQueueManager(QObject):
             del self._reviews[job_id]
             job.status = '완료'
         else:
-            self._park_completed_draft(job, (work_dir, entry['path']))
+            del self._reviews[job_id]
+            self._schedule_retry(job, {})
         self._persist()
         if saved:
             self.job_done.emit(job_id, {'steps': {'publish': {'status': 'success'}}})
         self.changed.emit()
+        if not saved:
+            self._start_next_if_idle()
         return True
 
     def _persist(self) -> None:
@@ -2525,7 +2601,7 @@ class JobQueueManager(QObject):
         "멀티 작업" 탭의 시작 버튼으로 명시적으로 시작시킬 때 쓴다.
         """
         self._paused_for_session_shutdown = False
-        self._start_next_if_idle(retry_drafts=True)
+        self._start_next_if_idle()
 
     def current_job(self) -> QueuedJob | None:
         return next(iter(self.running_jobs()), None)
@@ -2542,7 +2618,7 @@ class JobQueueManager(QObject):
         return job_id in self._reviews
 
     def has_pending_work(self) -> bool:
-        return bool(self._pending) or self._next_retry_job() is not None
+        return bool(self._pending)
 
     def active_workers(self) -> list[PipelineWorker]:
         workers = [self._worker] if self._worker is not None and self._worker.isRunning() else []
@@ -2562,13 +2638,7 @@ class JobQueueManager(QObject):
         중간에 강제 종료하는 기능은 이번 범위가 아니고, 대기 중인 작업만 취소한다.
         해당 job_id가 대기열에 없으면(이미 시작됐거나 잘못된 id) False를 반환한다.
         """
-        for i, job in enumerate(self._pending):
-            if job.job_id == job_id:
-                del self._pending[i]
-                self._persist()
-                self.changed.emit()
-                return True
-        return False
+        return any(job.job_id == job_id for job in self._pending) and bool(self.remove_pending_bulk({job_id}))
 
     def move_pending(self, job_id: int, offset: int) -> bool:
         """대기 중인 작업의 실행 순서를 offset만큼 옮긴다(-1=위로, +1=아래로, 사용자 요청).
@@ -2593,7 +2663,18 @@ class JobQueueManager(QObject):
         remove_pending을 반복 호출하는 것과 결과는 같지만, 매번 changed를 emit하지
         않고 한 번만 emit해 UI 갱신을 한 번으로 묶는다. 삭제된 개수를 반환한다.
         """
-        remaining = [job for job in self._pending if job.job_id not in job_ids]
+        remaining = []
+        for job in self._pending:
+            if job.job_id not in job_ids:
+                remaining.append(job)
+                continue
+            work_dir = job.context.resume_work_dir
+            if job.retry_kind and work_dir is not None and work_dir.is_dir():
+                try:
+                    pipeline.dismissed_checkpoint(job.context, work_dir).touch()
+                except OSError:
+                    logger.exception('작업을 대기열에서 숨기는 상태를 저장하지 못했습니다.')
+                    remaining.append(job)
         removed = len(self._pending) - len(remaining)
         for job_id in job_ids:
             entry = self._reviews.get(job_id)
@@ -2678,6 +2759,7 @@ class JobQueueManager(QObject):
         """
         for job in self._pending:
             if job.job_id == job_id:
+                context.checkpoint_id = job.context.checkpoint_id
                 job.context = context
                 job.label = label
                 self._persist()
@@ -2685,36 +2767,43 @@ class JobQueueManager(QObject):
                 return True
         return False
 
-    def _next_retry_job(self) -> QueuedJob | None:
-        if self._shutting_down or self.running_jobs():
-            return None
-        for entry in self._reviews.values():
-            if entry.get('recovery') != 'retry' or entry['worker'] is not None:
-                continue
-            job = entry['job']
-            checkpoint = pipeline.load_resume_checkpoint(job.context)
-            if checkpoint is not None and pipeline.can_auto_retry_draft(job.context, *checkpoint):
-                return job
-        return None
-
-    def _start_next_if_idle(self, *, retry_drafts=False) -> None:
+    def _start_next_if_idle(self) -> None:
         if self._shutting_down or self._paused_for_session_shutdown or self._current is not None:
             return
-
-        job = self._next_retry_job() if retry_drafts else None
-        auto_retry = job is not None
-        if auto_retry:
-            del self._reviews[job.job_id]
+        if not self._pending:
+            return
+        job = self._pending.pop(0)
+        context = job.context
+        previous_workspace = context.queue_workspace, context.work_dir, context.resume_work_dir
+        previous_status = job.status
+        was_running = job.attempt_running
+        if context.workflow_kind == 'style':
+            from source.style_multitask.runner import new_work_dir
+            workspace = new_work_dir()
         else:
-            if not self._pending:
-                return
-            job = self._pending.pop(0)
-        job.status = "임시저장 중 · 자동 재시도" if auto_retry else "진행중"
+            workspace = pipeline._resolve_work_dir(context.keyword)
+        context.queue_workspace = workspace
+        context.work_dir = None
+        context.resume_work_dir = workspace
+        job.attempt_count += 1
+        job.attempt_running = True
+        job.status = "진행중"
         self._current = job
-        self._persist()
+        try:
+            self._persist()
+        except OSError:
+            logger.exception('시도 횟수를 저장하지 못해 작업 시작을 보류했습니다.')
+            context.queue_workspace, context.work_dir, context.resume_work_dir = previous_workspace
+            job.attempt_count -= 1
+            job.attempt_running = was_running
+            job.status = previous_status
+            self._current = None
+            self._pending.insert(0, job)
+            self.changed.emit()
+            return
         self.changed.emit()
 
-        worker = PipelineWorker(job.context, auto_retry=True) if auto_retry else PipelineWorker(job.context)
+        worker = PipelineWorker(job.context)
         self._connect_worker(job, worker)
         self._worker = worker
         worker.start()
@@ -2748,12 +2837,15 @@ class JobQueueManager(QObject):
             self.review_requested.emit(worker, Path(path))
         self._start_next_if_idle()
 
-    def open_review(self, job_id: int, *, editor_checked=False) -> bool:
+    def open_review(self, job_id: int) -> bool:
         entry = self._reviews.get(job_id)
         if entry is None or entry['job'].status in ('임시저장 중', '취소 중…'):
             return False
         state = entry.get('recovery', '')
-        if state in ('unknown', 'saved', 'missing') or (state == 'editor' and not editor_checked):
+        if state in ('unknown', 'saved', 'missing', 'cleanup', 'editor'):
+            return False
+        job = entry['job']
+        if job.attempt_count >= _QUEUE_MAX_ATTEMPTS and not job.attempt_running:
             return False
         if entry['worker'] is None:
             worker = PipelineWorker(entry['job'].context)
@@ -2768,7 +2860,11 @@ class JobQueueManager(QObject):
     def mark_review_approved(self, worker: PipelineWorker) -> None:
         for entry in self._reviews.values():
             if entry['worker'] is worker:
-                entry['job'].status = '임시저장 중'
+                job = entry['job']
+                if not job.attempt_running:
+                    job.attempt_count += 1
+                    job.attempt_running = True
+                job.status = '임시저장 중'
                 entry['publishing'] = True
                 self._persist()
                 self.changed.emit()
@@ -2788,7 +2884,6 @@ class JobQueueManager(QObject):
         finished_job = self._current if is_current else review['job']
         finished_worker = self._worker if is_current else review['worker']
         checkpoint = pipeline.load_resume_checkpoint(finished_job.context)
-        auto_retry = getattr(finished_worker, 'auto_retry', False) is True
         steps = result.get('steps', {})
         generation = steps.get('generate', {})
         session_shutdown = (
@@ -2797,31 +2892,22 @@ class JobQueueManager(QObject):
         )
         if session_shutdown:
             self._paused_for_session_shutdown = True
-        canceled = any(step.get('status') == 'canceled' for step in steps.values())
-        recovery_result = None if auto_retry and canceled else result
-        recovery = pipeline.publish_recovery_state(*checkpoint, recovery_result) if checkpoint else ''
+        recovery = pipeline.publish_recovery_state(*checkpoint, result) if checkpoint else ''
         if recovery == 'saved' and steps.get('publish', {}).get('status') != 'success':
             result = {**result, 'steps': {**steps, 'publish': {'status': 'success'}}}
         steps = result.get("steps", {}).values()
         canceled = any(step.get("status") == "canceled" for step in steps)
-        failed = any(step.get("status") == "failed" for step in steps)
-        completed = (not canceled and
-                     (not failed or result.get('steps', {}).get('publish', {}).get('status') == 'success'))
-        # A restored review job has no running worker until the user double-clicks
-        # it. That worker may fail while checking the login session, before it
-        # reaches request_review(). Keep the saved draft in the review list in
-        # that case: removing it would make a transient login failure look like
-        # the user deleted the draft. Explicit deletion changes the status to
-        # "취소 중…", and sending the draft changes it to "임시저장 중", so those
-        # paths still finish normally below.
-        if (review is not None and finished_job.status == "확인 필요" and (failed or canceled)
+        failed = (any(step.get("status") == "failed" for step in steps)
+                  and result.get('steps', {}).get('publish', {}).get('status') != 'success')
+        # Closing the review keeps its completed draft available.
+        if (review is not None and finished_job.status == "확인 필요" and canceled
                 and checkpoint is not None and recovery != 'saved'):
             if finished_worker is not None:
                 finished_worker.wait()
             review['worker'] = None
             self._persist()
             self.changed.emit()
-            logger.info("초안 검토 작업 #%s을 로그인 확인 실패 후 대기열에 유지했습니다.", job_id)
+            logger.info("초안 검토 작업 #%s을 검토 대기열에 유지했습니다.", job_id)
             return
         finished_job.status = "취소됨" if canceled else ("실패" if failed else ("수동 발행 대기" if any(step.get("status") == "manual_ready" for step in steps) else "완료"))
         self.job_done.emit(job_id, result)
@@ -2838,7 +2924,13 @@ class JobQueueManager(QObject):
             finished_worker.wait()
         if is_current:
             self._worker = None
+        context = finished_job.context
+        context.queue_workspace = None
+        counted = finished_job.attempt_running
+        finished_job.attempt_running = False
         if session_shutdown:
+            if counted:
+                finished_job.attempt_count -= 1
             if finished_job.context.work_dir is not None:
                 finished_job.context.resume_work_dir = finished_job.context.work_dir
             finished_job.status = "대기"
@@ -2847,40 +2939,43 @@ class JobQueueManager(QObject):
             self.changed.emit()
             logger.warning("Windows 세션 종료로 대기열을 일시 중지했습니다. ‘대기 작업 시작’으로 재개할 수 있습니다.")
             return
-        checkpoint = pipeline.load_resume_checkpoint(finished_job.context)
+        if self._shutting_down and canceled and counted:
+            finished_job.attempt_count -= 1
+        if not is_current:
+            self._reviews.pop(job_id, None)
+        work_dir = context.work_dir or context.resume_work_dir
+        if work_dir is not None:
+            context.resume_work_dir = work_dir
+        checkpoint = pipeline.load_resume_checkpoint(context)
+        restart = False
         if checkpoint is not None:
             work_dir, _ = checkpoint
-            if (recovery and recovery != 'saved' and (not canceled or auto_retry or recovery == 'unknown') and
-                    not pipeline.dismissed_checkpoint(finished_job.context, work_dir).exists()):
-                self._park_completed_draft(finished_job, checkpoint, recovery_result)
-                self._persist()
-                self.changed.emit()
-                self._start_next_if_idle(retry_drafts=completed)
-                return
-        elif failed and finished_job.context.resume_only and finished_job.status != '취소 중…':
+            if not pipeline.dismissed_checkpoint(context, work_dir).exists():
+                if failed and not canceled and (
+                    not recovery or self._can_restart_from_checkpoint(finished_job, checkpoint, recovery)
+                ):
+                    restart = True
+                elif recovery and recovery != 'saved' and (not canceled or recovery == 'unknown'):
+                    self._park_completed_draft(finished_job, checkpoint, result)
+        elif (failed or canceled) and (
+            pipeline.publish_outcome_unknown(result.get('steps', {}).get('publish', {}))
+            or work_dir is not None and pipeline.has_publish_recovery_markers(work_dir)
+        ):
             self._park_missing_draft(finished_job)
-            self._persist()
-            self.changed.emit()
-            self._start_next_if_idle()
-            return
-        if self._shutting_down and recovery != 'saved':
-            # Closing the application pauses the current job; explicit cancel
-            # through the queue remains a separate operation.
-            if is_current:
+        elif failed and not canceled:
+            restart = True
+
+        if restart:
+            self._schedule_retry(finished_job, result)
+        elif self._shutting_down and canceled and job_id not in self._reviews:
+            if checkpoint is None:
                 finished_job.status = "대기"
                 self._pending.insert(0, finished_job)
             else:
-                finished_job.status = "확인 필요"
-                review['worker'] = None
-                review.pop('publishing', None)
-            self._persist()
-            self.changed.emit()
-            return
-        if review is not None:
-            del self._reviews[job_id]
+                self._park_completed_draft(finished_job, checkpoint, result)
         self._persist()
         self.changed.emit()
-        self._start_next_if_idle(retry_drafts=completed)
+        self._start_next_if_idle()
 
 
 class StepWorker(QThread):
@@ -3594,6 +3689,8 @@ class MultiTaskTab(QWidget):
             item = QListWidgetItem(
                 f"작업 #{job.job_id}: {job.label} ({job.status}) · {model_label} · {account_label}"
             )
+            if job.attempt_count:
+                item.setToolTip(f"시도 {job.attempt_count}/{_QUEUE_MAX_ATTEMPTS}")
             item.setData(Qt.ItemDataRole.UserRole, job.job_id)
             self.current_list.addItem(item)
             if job.job_id == selected_id:
@@ -3621,6 +3718,11 @@ class MultiTaskTab(QWidget):
             state = "대기"
             if self.job_queue.is_review_job(job.job_id):
                 state = job.status
+                if job.attempt_count >= _QUEUE_MAX_ATTEMPTS and not job.attempt_running:
+                    if self.job_queue.review_recovery(job.job_id) != 'cleanup':
+                        state += ' · 재시도 한도 도달'
+            elif job.retry_kind == 'full':
+                state = f"{job.status} · 시도 {job.attempt_count}/{_QUEUE_MAX_ATTEMPTS}"
             elif job.context.resume_work_dir is not None:
                 state = "복원 대기 · 처음부터 재생성"
             item = QListWidgetItem(f"작업 #{job.job_id}: {job.label} ({state}) · {model_label} · {account_label}")
@@ -3628,10 +3730,10 @@ class MultiTaskTab(QWidget):
                 item.setBackground(QColor('#fff0b3'))
                 item.setForeground(QColor('#543600'))
                 hint = {
-                    'retry': '진행 중인 작업이 완료되면 기존 초안으로 자동 재시도합니다. 더블클릭하여 직접 검토할 수도 있습니다.',
                     'editor': '더블클릭하여 이전 작성 탭 확인 안내를 여세요.',
                     'unknown': '더블클릭하여 네이버 임시저장 목록에서 확인한 결과를 기록하세요.',
                     'missing': '작업 폴더에 복원 기록이 가리키는 Markdown 파일이 있는지 확인하세요.',
+                    'cleanup': '작업 폴더를 사용하는 프로그램을 닫고 더블클릭하여 정리를 다시 시도하세요.',
                 }.get(self.job_queue.review_recovery(job.job_id), '더블클릭하여 초안을 검토하세요.')
                 item.setToolTip(job.status if job.status in ('임시저장 중', '취소 중…') else hint)
             if job.context.resume_work_dir is not None:
@@ -3668,16 +3770,20 @@ class MultiTaskTab(QWidget):
             elif state == 'missing':
                 QMessageBox.warning(self, '초안 파일 확인 필요',
                                     '복원 기록에 지정된 Markdown을 작업 폴더에서 찾지 못했습니다. 파일을 복구한 뒤 앱을 다시 시작하세요.')
+            elif state == 'cleanup':
+                self.job_queue.restart_review_job(job_id)
             elif state == 'editor':
                 dialog = QMessageBox(QMessageBox.Icon.Information, '이전 작성 탭 확인',
                     'Chrome에 작성 중인 글이 남아 있으면 그 탭에서 이어서 작성하세요. '
-                    '이전 탭을 확인했고 기존 Markdown 초안으로 다시 진행하려면 아래 버튼을 누르세요.',
+                    '이전 탭을 확인했고 정보 수집부터 다시 시작하려면 아래 버튼을 누르세요.',
                     parent=self)
-                open_draft = dialog.addButton('기존 초안 열기', QMessageBox.ButtonRole.ActionRole)
+                job = next((job for job in self.job_queue.pending_jobs() if job.job_id == job_id), None)
+                limit_reached = job is not None and job.attempt_count >= _QUEUE_MAX_ATTEMPTS and not job.attempt_running
+                restart = None if limit_reached else dialog.addButton('정보 수집부터 다시 시작', QMessageBox.ButtonRole.ActionRole)
                 dialog.addButton(QMessageBox.StandardButton.Close)
                 dialog.exec()
-                if dialog.clickedButton() is open_draft:
-                    self.job_queue.open_review(job_id, editor_checked=True)
+                if restart is not None and dialog.clickedButton() is restart:
+                    self.job_queue.restart_review_job(job_id)
             else:
                 self.job_queue.open_review(job_id)
             return
@@ -3713,8 +3819,7 @@ class MultiTaskTab(QWidget):
             return
         try:
             saved = selected is saved_button
-            if self.job_queue.resolve_save_status(job_id, saved=saved) and not saved:
-                self.job_queue.open_review(job_id)
+            self.job_queue.resolve_save_status(job_id, saved=saved)
         except OSError:
             logger.exception('네이버 임시저장 확인 결과를 기록하지 못했습니다.')
             QMessageBox.warning(self, '저장 여부 확인', '확인 결과를 기록하지 못했습니다. 대기열에서 다시 확인하세요.')

@@ -43,7 +43,8 @@ def test_blog_search_uses_hub_in_keyword_analysis_and_crawler(monkeypatch):
 def test_dates_duplicates_and_unknown_volume(monkeypatch, tmp_path):
     today = datetime.now(timezone(timedelta(hours=9))).date()
     monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': [{'relKeyword': '테스트', 'monthlyPcQcCnt': '< 10', 'monthlyMobileQcCnt': 100}]})
-    items = [{'link': str(i), 'postdate': (today - timedelta(days=i)).strftime('%Y%m%d')} for i in (0, 6, 7, 29, 30)]
+    items = [{'link': str(i), 'postdate': (today - timedelta(days=i)).strftime('%Y%m%d'), 'title': '테스트'}
+             for i in (0, 6, 7, 29, 30)]
     items.append(items[0])
     monkeypatch.setattr(analysis, 'search_blog', lambda *args, **kwargs: {'items': items, 'total': len(items)})
     result = analysis.analyze('테스트', {}, {}, threading.Event())[0]
@@ -71,13 +72,20 @@ def test_search_volume_distinguishes_unmatched_candidates_from_missing_counts(mo
     assert store.list() == sorted(results, key=lambda row: row.key)
 
 
-def test_pagination_limit_and_bad_date(monkeypatch):
+def test_first_page_only_even_when_api_total_exceeds_1000(monkeypatch):
     today = datetime.now(timezone(timedelta(hours=9))).strftime('%Y%m%d')
     monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': []})
-    monkeypatch.setattr(analysis, 'search_blog', lambda *args, **kwargs: {'items': [{'link': str(kwargs['start'] + i), 'postdate': today} for i in range(100)], 'total': 2000})
-    result = analysis.analyze('word', {}, {}, threading.Event())[0]
-    assert result.count_30 == 1000 and not result.exact_30 and not result.exact_7
-
+    search = Mock(return_value={'items': [
+        {'link': str(i), 'postdate': today, 'title': 'word' if i < 12 or i == 100 else 'other'}
+        for i in range(101)
+    ], 'total': 2000})
+    monkeypatch.setattr(analysis, 'search_blog', search)
+    cancel = threading.Event()
+    result, = analysis.analyze('word', {}, {}, cancel)
+    search.assert_called_once_with('word', {}, cancel, start=1, display=100, sort='date')
+    assert result.count_30 == 100 and not result.exact_30 and not result.exact_7
+    assert result.title_count_30 == result.competition_publications == 12
+    assert result.blog_sample_limit == 100 and result.status == 'complete'
 
 
 def test_auth_and_cancelled_retry(monkeypatch):
@@ -137,6 +145,17 @@ def test_missing_total_is_failed(monkeypatch):
     assert analysis.analyze('word', {}, {}, threading.Event())[0].status == 'error'
 
 
+def test_responded_items_cannot_exceed_total(monkeypatch):
+    today = datetime.now(timezone(timedelta(hours=9))).strftime('%Y%m%d')
+    monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': []})
+    monkeypatch.setattr(analysis, 'search_blog', lambda *args, **kwargs: {
+        'items': [{'postdate': today, 'title': 'word'}], 'total': 0,
+    })
+    result, = analysis.analyze('word', {}, {}, threading.Event())
+    assert result.status == 'error'
+    assert result.competition_publications is None
+
+
 def test_independent_exactness_and_bad_records(monkeypatch):
     today = datetime.now(timezone(timedelta(hours=9))).date()
     monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': []})
@@ -159,10 +178,11 @@ def test_zero_search_volume_and_100_item_page(monkeypatch):
         start = kwargs['start']
         calls.append(start)
         count = 100 if start == 1 else 1
-        return {'items': [{'link': str(start + i), 'postdate': today} for i in range(count)], 'total': 101}
+        return {'items': [{'link': str(start + i), 'postdate': today, 'title': 'word'} for i in range(count)], 'total': 101}
     monkeypatch.setattr(analysis, 'search_blog', page)
     result = analysis.analyze('word', {}, {}, threading.Event())[0]
-    assert calls == [1, 101] and result.count_30 == 101 and result.exact_30
+    assert calls == [1] and result.count_30 == 100 and not result.exact_30
+    assert result.competition_publications == 100
     assert result.competition is None
 
 
@@ -173,8 +193,9 @@ def test_malformed_api_rows_do_not_create_exact_counts(monkeypatch):
         {'relKeyword': 'word', 'monthlyPcQcCnt': -1, 'monthlyMobileQcCnt': True},
     ]})
     monkeypatch.setattr(analysis, 'search_blog', lambda *args, **kwargs: {
-        'items': [{'link': ['invalid'], 'postdate': today}, {'link': 'valid', 'postdate': today}],
-        'total': 3,
+        'items': [{'link': 'bad-date', 'postdate': 'invalid'},
+                  {'link': 'valid', 'postdate': today, 'title': 'word'}],
+        'total': 2,
     })
     result, = analysis.analyze('word', {}, {}, threading.Event())
     assert (result.pc, result.mobile) == (None, None)
@@ -190,7 +211,7 @@ def test_missing_ad_result_is_an_api_error(monkeypatch):
         analysis.analyze('word', {}, {}, threading.Event())
 
 
-def test_title_counts_use_all_tokens_unique_links_and_calendar_boundaries(monkeypatch, tmp_path):
+def test_title_counts_use_all_tokens_and_calendar_boundaries_without_requiring_links(monkeypatch, tmp_path):
     today = datetime.now(timezone(timedelta(hours=9))).date()
     monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': []})
     items = [
@@ -199,7 +220,8 @@ def test_title_counts_use_all_tokens_unique_links_and_calendar_boundaries(monkey
         ('b', 6, '오르<b>골</b>&nbsp;d&#105;y'),
         ('c', 7, '오르골 만들기'),
         ('d', 29, None),
-        ('d', 29, 'diy 오르골 체험'),
+        (None, 29, '<em>diy</em> 오르골 체험'),
+        ('attribute', 29, '<span title="DIY">오르골</span>'),
         ('e', 30, '기간 경계를 확인할 글'),
         ('f', -1, '오르골 DIY'),
     ]
@@ -212,8 +234,7 @@ def test_title_counts_use_all_tokens_unique_links_and_calendar_boundaries(monkey
     result, = analysis.analyze('오르골 DIY', {}, {}, threading.Event())
 
     search.assert_called_once()
-    assert (result.count_7, result.count_30) == (2, 4)
-    assert (result.title_count_7, result.title_count_30) == (2, 3)
+    assert (result.title_count_7, result.title_count_30) == (3, 4)
     assert result.title_exact_7 and result.title_exact_30
     store = KeywordStorage(tmp_path / 'keywords.db')
     store.save([result])
@@ -223,7 +244,7 @@ def test_title_counts_use_all_tokens_unique_links_and_calendar_boundaries(monkey
 def test_title_zero_is_exact_only_for_covered_period(monkeypatch):
     date = (datetime.now(timezone(timedelta(hours=9))).date() - timedelta(days=7)).strftime('%Y%m%d')
     monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': []})
-    search = Mock(side_effect=lambda *args, start: {
+    search = Mock(side_effect=lambda *args, start, **kwargs: {
         'items': [{'link': str(start + offset), 'postdate': date, 'title': '오르골 만들기'}
                   for offset in range(100)],
         'total': 2000,
@@ -232,13 +253,14 @@ def test_title_zero_is_exact_only_for_covered_period(monkeypatch):
 
     result, = analysis.analyze('수원 오르골', {}, {}, threading.Event())
 
-    assert search.call_count == 10
-    assert result.count_30 == 1000 and result.error == 'page_limit'
+    assert search.call_count == 1
+    assert result.count_30 == 100 and not result.error
     assert (result.title_count_7, result.title_count_30) == (0, 0)
     assert result.title_exact_7 and not result.title_exact_30
+    assert result.competition_publications == 0
 
 
-def test_missing_title_only_limits_title_count_in_its_period(monkeypatch):
+def test_missing_title_is_not_a_match(monkeypatch):
     today = datetime.now(timezone(timedelta(hours=9))).date()
     monkeypatch.setattr(analysis, 'related_keywords', lambda *args: {'keywordList': []})
     monkeypatch.setattr(analysis, 'search_blog', lambda *args, **kwargs: {
@@ -253,7 +275,8 @@ def test_missing_title_only_limits_title_count_in_its_period(monkeypatch):
 
     assert result.exact_7 and result.exact_30 and result.status == 'complete'
     assert (result.title_count_7, result.title_count_30) == (1, 1)
-    assert result.title_exact_7 and not result.title_exact_30
+    assert result.title_exact_7 and result.title_exact_30
+    assert result.competition_publications == 1
 
 
 def test_legacy_saved_keyword_has_no_title_measurement(tmp_path):

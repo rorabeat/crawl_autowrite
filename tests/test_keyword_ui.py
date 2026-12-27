@@ -1,5 +1,6 @@
 import csv
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -24,6 +25,8 @@ def result(word, volume, week, month):
     return analysis.KeywordResult(
         keyword=word, key=analysis.normalize(word), seed="국내 온천", pc=volume, mobile=0,
         count_7=week, count_30=month, exact_7=True, exact_30=True,
+        title_count_7=week, title_count_30=month, title_exact_7=True, title_exact_30=True,
+        blog_sample_limit=100,
         checked_at="2026-12-22T12:00:00+09:00",
     )
 
@@ -56,6 +59,7 @@ def test_keyword_filters_selection_storage_and_displayed_csv(window, qtbot, monk
                 keyword.title_count_7 = 0
                 keyword.title_exact_7 = True
                 keyword.title_count_30 = 12
+                keyword.title_exact_30 = False
             on_result(keyword)
             on_progress(index, len(examples))
 
@@ -77,8 +81,7 @@ def test_keyword_filters_selection_storage_and_displayed_csv(window, qtbot, monk
     assert len(page._selected()) == 8
     page.table.sortItems(2, app.Qt.SortOrder.AscendingOrder)
     assert [row.pc for row in page._visible()] == sorted(row[1] for row in examples)
-    assert page.table.item(2, 7).text() == "0"
-    assert page.table.item(2, 8).text() == "12 이상 · 판정 보류"
+    assert page.table.item(2, 3).text() == "12"
     path = tmp_path / "키워드.csv"
     monkeypatch.setattr(keyword_ui.QFileDialog, "getSaveFileName", lambda *_: (str(path), "CSV"))
     page.csv_button.click()
@@ -87,9 +90,9 @@ def test_keyword_filters_selection_storage_and_displayed_csv(window, qtbot, monk
         rows = list(csv.DictReader(output))
     assert len(rows) == 12
     assert rows[0]["키워드"] == "리조트"
-    assert rows[0]["30일 제목 일치"] == "미확인"
-    assert rows[2]["7일 제목 일치"] == "0"
-    assert rows[2]["30일 제목 일치"] == "12 이상 · 판정 보류"
+    assert rows[0]["30일 제목 일치"] == "44"
+    assert rows[2]["30일 제목 일치"] == "12"
+    assert "100" in rows[2]["집계 범위"]
     assert next(row for row in rows if "추천," in row["키워드"])["키워드"] == '\'=추천, "목록"'
     assert all(row["상태"] == "완료" for row in rows)
     page.save_button.click()
@@ -175,8 +178,8 @@ def test_monthly_volume_cap_persists_and_skips_blog_search(qtbot, monkeypatch, t
     monkeypatch.setattr(analysis, "search_blog", search)
     reopened.start_button.click()
     qtbot.waitUntil(lambda: reopened.active_worker() is None)
-    assert [call.args[0] for call in search.call_args_list] == ["가족탕", "숙소", "가족탕", "숙소"]
-    assert all(call.kwargs == {"display": 10, "sort": "sim"} for call in search.call_args_list[-2:])
+    assert [call.args[0] for call in search.call_args_list] == ["가족탕", "숙소"]
+    assert all(call.kwargs == {"start": 1, "display": 100, "sort": "date"} for call in search.call_args_list)
     assert {row.keyword for row in reopened._visible()} == {"가족탕", "숙소"}
     assert reopened.progress_bar.maximum() == 2
 
@@ -184,7 +187,7 @@ def test_monthly_volume_cap_persists_and_skips_blog_search(qtbot, monkeypatch, t
     reopened.term_edit.setPlainText("온천")
     reopened.start_button.click()
     qtbot.waitUntil(lambda: reopened.active_worker() is None)
-    assert search.call_count == 4
+    assert search.call_count == 2
     assert "상한 이내의 후보가 없습니다" in reopened.status_label.text()
     reopened.maximum_volume.setValue(0)
     assert json.loads(settings.read_text(encoding="utf-8"))["maximum_monthly_volume"] == 0
@@ -244,7 +247,7 @@ def test_ai_mode_restores_model_and_analyzes_only_generated_candidates(qtbot, mo
 
     runner.assert_called_once()
     assert [call.args[0] for call in related.call_args_list] == [",".join(words[:5]), words[5]]
-    assert [call.args[0] for call in search.call_args_list] == [words[0], *words[2:]] * 2
+    assert [call.args[0] for call in search.call_args_list] == [words[0], *words[2:]]
     assert [(reopened._results[word].pc, reopened._results[word].mobile) for word in ("나하 공항", "나하 버스")] == [
         (900, 1100), (None, None),
     ]
@@ -279,80 +282,135 @@ def test_ai_login_failure_is_shown_without_starting_naver_analysis(qtbot, monkey
     related.assert_not_called()
 
 
-@pytest.mark.parametrize("codex_available", [True, False])
-def test_direct_competition_uses_relevance_snippets_even_without_ai_candidates(
-    qtbot, monkeypatch, tmp_path, fake_credentials, codex_available,
+def test_fixed_first_page_uses_numeric_title_count_and_no_direct_competition(
+    qtbot, monkeypatch, tmp_path, fake_credentials,
 ):
     page = keyword_ui.KeywordPage(tmp_path / "keywords.db", Mock())
     qtbot.addWidget(page)
-    assert not page.ai_enabled.isChecked()
-    page.only_matching.setChecked(False)
-    page.term_edit.setPlainText("수원 오르골 만들기")
+    page.term_edit.setPlainText("수원 오르골")
     monkeypatch.setattr(analysis, "related_keywords", lambda *_: {"keywordList": [
-        {"relKeyword": "수원오르골만들기", "monthlyPcQcCnt": 100, "monthlyMobileQcCnt": 490},
-        {"relKeyword": "수원 오르골 공방", "monthlyPcQcCnt": 100, "monthlyMobileQcCnt": 0},
+        {"relKeyword": "수원오르골", "monthlyPcQcCnt": 1200, "monthlyMobileQcCnt": 0},
     ]})
-
-    def search(word, credentials, cancel, *, sort="date", **kwargs):
-        if sort == "date":
-            return {"total": 0, "items": []}
-        assert kwargs == {"display": 10}
-        items = [
-            {"link": "a", "title": "<b>수원</b> 공방&nbsp;제작 체험", "description": "체험 시간과 예약"},
-            {"link": "a", "title": "중복"},
-            {"link": "b", "title": "수원 오르골 만들기", "description": "완제품 쇼핑"},
-            {"link": "c"},
-        ]
-        return {"total": len(items), "items": items}
-
+    day = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
+    search = Mock(return_value={"total": 1200, "items": [
+        {"link": str(index), "postdate": day, "title": "수원 오르골" if index < 12 else "오르골"}
+        for index in range(100)
+    ]})
+    runner = Mock()
     monkeypatch.setattr(analysis, "search_blog", search)
-
-    def run(args, *, input_text, on_diagnostic_line, **kwargs):
-        assert args[args.index("--model") + 1] == ai.DEFAULT_MODEL
-        assert args[args.index("--sandbox") + 1] == "read-only"
-        groups = json.loads(input_text.splitlines()[-1])
-        assert [group["keyword"] for group in groups] == ["수원 오르골 만들기", "수원 오르골 공방"]
-        assert groups[0]["posts"] == [
-            {"title": "수원 공방 제작 체험", "description": "체험 시간과 예약"},
-            {"title": "수원 오르골 만들기", "description": "완제품 쇼핑"},
-            {"title": "", "description": ""},
-        ]
-        if not codex_available:
-            on_diagnostic_line("Not logged in", True)
-            return 1
-        output = Path(args[args.index("--output-last-message") + 1])
-        output.write_text(json.dumps({"groups": [["direct", "other", "direct"], ["unclear", "unclear", "unclear"]]}),
-                          encoding="utf-8")
-        return 0
-
-    runner = Mock(side_effect=run)
     monkeypatch.setattr(ai.subprocess_runner, "run", runner)
+    page.maximum_publications.setValue(12)
     page.start_button.click()
     qtbot.waitUntil(lambda: page.active_worker() is None)
-    runner.assert_called_once()
-    page.table.sortItems(2, app.Qt.SortOrder.DescendingOrder)
-    cell = page.table.item(0, 3)
-    assert page.table.item(0, 2).text() == "590"
-    if not codex_available:
-        assert cell.text() == "미확인"
-        assert "Codex CLI 로그인이 필요합니다" in page.progress_log.toPlainText()
-        assert page._results["수원 오르골 만들기"].exact_30
-        return
-    assert cell.text() == "1/3"
-    assert "자료 부족 1건" in cell.toolTip()
-    assert page.table.item(1, 3).text() == "미확인"
-    assert "상위 3건 모두" in page.table.item(1, 3).toolTip()
-    path = tmp_path / "키워드.csv"
-    keyword_ui.write_csv(path, page._visible())
-    with path.open(encoding="utf-8-sig", newline="") as output:
-        first = next(csv.DictReader(output))
-    assert first["상위 10개 직접 경쟁"] == "1/3"
-    assert first["직접 경쟁 자료 부족"] == "1"
-    page.select_all.click()
-    page.save_button.click()
-    page.set_saved_mode(True)
-    page.table.sortItems(2, app.Qt.SortOrder.DescendingOrder)
-    assert page.table.item(0, 3).text() == "1/3"
+
+    assert search.call_count == 1
+    assert search.call_args.kwargs == {"start": 1, "display": 100, "sort": "date"}
+    runner.assert_not_called()
+    assert page.table.rowCount() == 1
+    assert page.table.item(0, 3).text() == "12"
+    assert page.table.item(0, 4).text() == "1.00%"
+    page.maximum_publications.setValue(11)
+    assert page.table.rowCount() == 0
+    page.maximum_publications.setValue(12)
+    page.maximum_competition.setValue(0.99)
+    assert page.table.rowCount() == 0
+
+
+def test_expand_both_sources_then_measure_only_selected_without_requerying_monthly_volume(
+    qtbot, monkeypatch, tmp_path, fake_credentials,
+):
+    root = "다이소 겨울"
+    glove = "다이소 겨울장갑"
+    hat = "다이소 겨울모자"
+    sock = "다이소 겨울양말"
+
+    def ad_reply(hint, *_):
+        if hint == root:
+            words = [(root, 1600), (sock, 1800)]
+        elif glove in hint.split(","):
+            words = [(glove, 2500)]
+        else:
+            words = []
+        return {"keywordList": [
+            {"relKeyword": word, "monthlyPcQcCnt": volume, "monthlyMobileQcCnt": 0}
+            for word, volume in words
+        ]}
+
+    ad = Mock(side_effect=ad_reply)
+    suggest = Mock(side_effect=lambda word, _: [glove, hat] if word == root else [])
+    day = datetime.now(timezone(timedelta(hours=9))).strftime("%Y%m%d")
+    search = Mock(return_value={"total": 1, "items": [
+        {"link": "glove", "postdate": day, "title": glove},
+    ]})
+    monkeypatch.setattr(analysis, "related_keywords", ad)
+    monkeypatch.setattr(analysis, "autocomplete_keywords", suggest)
+    monkeypatch.setattr(analysis, "search_blog", search)
+    enqueue = Mock()
+    database = tmp_path / "keywords.db"
+    page = keyword_ui.KeywordPage(database, enqueue)
+    qtbot.addWidget(page)
+    page.term_edit.setPlainText(root)
+    page.discover_button.click()
+    qtbot.waitUntil(lambda: page.active_worker() is None)
+
+    assert suggest.call_args_list[0].args[0] == root
+    search.assert_not_called()
+    assert [call.args[0] for call in fake_credentials.call_args_list] == ["ad"]
+    rows = {row.keyword: index for index, row in enumerate(page._visible())}
+    assert set(rows) == {root, glove, hat, sock}
+    assert page.table.item(rows[glove], 2).text() == "2,500"
+    assert page.table.item(rows[hat], 2).text() == "미확인"
+    assert page.table.item(rows[hat], 3).text() == "미조회"
+    assert not page.measure_button.isEnabled()
+    assert not page._selected()
+    page.table.item(rows[glove], 0).setCheckState(app.Qt.CheckState.Checked)
+    assert page.measure_button.isEnabled()
+    assert not page.save_button.isEnabled()
+    assert not page.queue_button.isEnabled()
+    page._save_or_delete()
+    page._queue_selected()
+    assert not database.exists()
+    enqueue.assert_not_called()
+
+    ad_calls = ad.call_count
+    page.measure_button.click()
+    qtbot.waitUntil(lambda: page.active_worker() is None)
+
+    assert [call.args[0] for call in fake_credentials.call_args_list] == ["ad", "search"]
+    assert ad.call_count == ad_calls
+    assert search.call_count == 1 and search.call_args.args[0] == glove
+    assert search.call_args.kwargs == {"start": 1, "display": 100, "sort": "date"}
+    rows = {row.keyword: index for index, row in enumerate(page._visible())}
+    assert page.table.item(rows[glove], 3).text() == "1"
+    assert page.table.item(rows[glove], 4).text() == "0.04%"
+    assert page.table.item(rows[hat], 3).text() == "미조회"
+    assert page.save_button.isEnabled()
+
+
+def test_failed_selected_candidate_can_retry_without_reexpansion(qtbot, monkeypatch, tmp_path, fake_credentials):
+    page = keyword_ui.KeywordPage(tmp_path / "keywords.db", Mock())
+    qtbot.addWidget(page)
+    word = "겨울 장갑"
+    candidate = analysis.KeywordResult(word, word, word, pc=2000, mobile=0, status="unmeasured",
+                                       discovery_sources=["네이버 자동완성"])
+    page._results[word] = candidate
+    page._render()
+    search = Mock(side_effect=[analysis.ApiError("network"), {"total": 0, "items": []}])
+    monkeypatch.setattr(analysis, "search_blog", search)
+    page.table.item(0, 0).setCheckState(app.Qt.CheckState.Checked)
+
+    page.measure_button.click()
+    qtbot.waitUntil(lambda: page.active_worker() is None)
+
+    assert page.table.item(0, 3).text() == "미확인"
+    assert page.measure_button.isEnabled()
+    assert not page.queue_button.isEnabled()
+    page.measure_button.click()
+    qtbot.waitUntil(lambda: page.active_worker() is None)
+
+    assert [call.args[0] for call in search.call_args_list] == [word, word]
+    assert page.table.item(0, 3).text() == "0"
+    assert not page.measure_button.isEnabled()
 
 
 def test_missing_settings_and_stale_updates(window, monkeypatch):

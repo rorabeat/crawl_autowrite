@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,7 @@ _WINDOWS_CLI_TERMINATED = (
     "CLI 종료 코드 0x40010004 (DBG_TERMINATE_PROCESS) · 작업 폴더의 초안을 확인한 뒤 다시 실행하세요.",
 )
 GENERATION_CLI_TERMINATED_ERROR = " · ".join(_WINDOWS_CLI_TERMINATED)
+_IMAGE_RESULT_FAILURE_PHASE = "AI 이미지 결과 확인"
 
 
 def _windows_ai_cli_failure(rc: int) -> tuple[str, str] | None:
@@ -162,6 +164,7 @@ class PipelineContext:
     )
     connect_affiliate_links: dict[str, str] = field(default_factory=dict)
     image_prompt_name: str | None = None
+    queue_workspace: Path | None = None
 
 
 @dataclass
@@ -198,6 +201,9 @@ class TaskItem:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     connect_affiliate_links: dict[str, str] = field(default_factory=dict)
     image_prompt_name: str | None = None
+    attempt_count: int = 0
+    attempt_running: bool = False
+    retry_kind: str = ""
 
     def to_pipeline_context(self) -> PipelineContext:
         return PipelineContext(
@@ -419,6 +425,15 @@ def read_work_result(work_dir: Path) -> dict:
         return {}
 
 
+def publish_outcome_unknown(publish: dict) -> bool:
+    error = publish.get('error')
+    return publish.get('status') == 'failed' and isinstance(error, str) and (
+        error == '자동 발행 실패. 브라우저와 상세 로그를 확인하세요.'
+        or '저장 결과 불명' in error or '임시저장 내역을 확인' in error
+        or '저장 결과를 확인하지 못' in error or '저장 결과가 불명' in error
+    )
+
+
 def publish_recovery_state(work_dir: Path, draft: Path, result: dict | None = None) -> str:
     _, confirmed, editor_opened = _publish_markers(work_dir, draft)
     if confirmed.is_file():
@@ -438,19 +453,16 @@ def publish_recovery_state(work_dir: Path, draft: Path, result: dict | None = No
         return ''
     if publish.get('status') == 'success':
         return 'saved'
-    if editor_opened.is_file():
-        return 'editor'
+    if publish_outcome_unknown(publish):
+        return 'unknown'
     if publish.get('status') == 'failed':
-        # Older runs recorded only a user-facing failure reason.
         error = publish.get('error')
-        if isinstance(error, str):
-            if ('작성 중인 탭' in error or '편집 가능한 표' in error
-                    or re.match(r'표 \d+ 작성 실패', error)):
-                return 'editor'
-            if error == '자동 발행 실패. 브라우저와 상세 로그를 확인하세요.':
-                return 'unknown'
+        if editor_opened.is_file() or (isinstance(error, str) and (
+            '작성 중인 탭' in error or '편집 가능한 표' in error or re.match(r'표 \d+ 작성 실패', error)
+        )):
+            return 'editor'
         return 'retry'
-    return ''
+    return 'editor' if editor_opened.is_file() else ''
 
 
 def resolve_publish_uncertainty(work_dir: Path, draft: Path, *, saved: bool) -> None:
@@ -469,6 +481,58 @@ def resolve_publish_uncertainty(work_dir: Path, draft: Path, *, saved: bool) -> 
 
 def dismissed_checkpoint(context: PipelineContext, work_dir: Path) -> Path:
     return work_dir / f'.queue-dismissed-{context.checkpoint_id}'
+
+
+def has_publish_recovery_markers(work_dir: Path) -> bool:
+    return any(path.is_file() for directory in (work_dir, config.output_dir(work_dir))
+               for kind in ('save-intent', 'save-confirmed', 'editor-opened')
+               for path in directory.glob(f'.{kind}-*.json') if '.checked-' not in path.name)
+
+
+def owns_queue_workspace(context: PipelineContext, work_dir: Path) -> bool:
+    if not re.fullmatch(r'[0-9a-f]{32}', context.checkpoint_id):
+        return False
+    if context.workflow_kind == 'style':
+        from source.style_multitask.runner import RUNS_ROOT
+        root = RUNS_ROOT
+    else:
+        root = config.POST_RESULT_ROOT
+    if (work_dir.is_symlink() or work_dir.resolve() != root.resolve() / work_dir.name
+            or work_dir.parent.resolve() != root.resolve()):
+        return False
+    marker = work_dir / f'.queue-workspace-{context.checkpoint_id}'
+    return marker.is_file() and not marker.is_symlink()
+
+
+def discard_queue_workspace(context: PipelineContext, work_dir: Path) -> None:
+    """Remove a failed attempt; retire an older checkpoint in a shared folder."""
+    if not owns_queue_workspace(context, work_dir):
+        if load_resume_checkpoint(context) is not None:
+            dismissed_checkpoint(context, work_dir).touch()
+        return
+    marker = work_dir / f'.queue-workspace-{context.checkpoint_id}'
+    # Keep proof of ownership until every generated file has been removed.
+    for path in work_dir.iterdir():
+        if path == marker:
+            continue
+        attributes = getattr(path.lstat(), 'st_file_attributes', 0)
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        elif attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            path.rmdir()
+        else:
+            shutil.rmtree(path)
+    marker.unlink()
+    try:
+        work_dir.rmdir()
+    except OSError:
+        marker.touch()
+        raise
+
+
+def create_queue_workspace(context: PipelineContext, work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=False)
+    (work_dir / f'.queue-workspace-{context.checkpoint_id}').touch(exist_ok=False)
 
 
 def recoverable_tasks() -> list[TaskItem]:
@@ -498,20 +562,7 @@ def recoverable_tasks() -> list[TaskItem]:
     return tasks
 
 
-def can_auto_retry_draft(context: PipelineContext, work_dir: Path, draft: Path) -> bool:
-    if publish_recovery_state(work_dir, draft) != 'retry':
-        return False
-    recovery = work_dir / f'.draft-recovery-{context.checkpoint_id}.json'
-    try:
-        data = json.loads(recovery.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get('dirty') is False
-
-
-def resume_completed_draft(context: PipelineContext, on_step, cancel_event, on_review, *, auto_retry=False) -> dict | None:
+def resume_completed_draft(context: PipelineContext, on_step, cancel_event, on_review) -> dict | None:
     """Reuse the existing draft and run only the Naver draft-save step."""
     checkpoint = _read_resume_checkpoint(context, inspect_blocked=True)
     if checkpoint is None:
@@ -545,14 +596,9 @@ def resume_completed_draft(context: PipelineContext, on_step, cancel_event, on_r
         if on_step:
             on_step('publish', 'skipped')
         return result
-    if auto_retry:
-        approved = can_auto_retry_draft(context, work_dir, draft)
-        if not approved:
-            logger.info('초안의 저장 또는 편집 상태가 바뀌어 자동 임시저장 재시도를 보류했습니다.')
-    else:
-        if on_step:
-            on_step('publish', 'review')
-        approved = on_review(draft) if on_review else False
+    if on_step:
+        on_step('publish', 'review')
+    approved = on_review(draft) if on_review else False
     if not approved or (cancel_event and cancel_event.is_set()):
         status, warning = 'canceled', None
     else:
@@ -560,9 +606,6 @@ def resume_completed_draft(context: PipelineContext, on_step, cancel_event, on_r
         if shortfall is not None:
             return blocked_images(shortfall)
         if on_step:
-            if auto_retry:
-                for name in result['steps']:
-                    on_step(name, 'reused')
             on_step('publish', 'running')
         status, warning = run_publish(draft, work_dir, account_id=context.account_id, cancel_event=cancel_event)
     result['steps']['publish'] = _publish_step(status, warning)
@@ -832,7 +875,9 @@ def _kill_chrome_on_cdp_port(port: int = 9333) -> None:
 def run_crawling(
     context: PipelineContext, work_dir: Path, cancel_event: threading.Event | None = None
 ) -> str:
-    """크롤링 사용 토글에 따라 blogcontentsClawring.py를 실행하고 신규 산출물만 blog/로 복사한다.
+    """대기열 수집 결과는 해당 작업의 blog/에 직접 저장한다.
+
+    단독 실행은 기존 수집 경로에서 신규 산출물만 blog/로 복사한다.
 
     크롤링 "미사용" 시 서브프로세스를 호출하지 않고 blog/ 폴더도 만들지 않는다.
     크롤링 0건은 정상 흐름으로 취급한다(예외 아님). cancel_event가 set된 상태로 들어오면
@@ -845,25 +890,26 @@ def run_crawling(
         return "canceled"
 
     crawler_dir = config.CRAWLER_DIR.resolve()
-    result_root = crawler_dir / "result"
-    before = set(result_root.rglob("*.txt")) if result_root.exists() else set()
-
     args = [config.DEFAULT_INTERPRETER_CONFIG["crawler"]] + config.build_crawler_args(
         context.keyword, count=context.crawl_count
     )
+    if context.queue_workspace is not None:
+        args.extend(["--output-dir", str(config.blog_dir(work_dir).resolve())])
+    else:
+        result_root = crawler_dir / "result"
+        before = set(result_root.rglob("*.txt")) if result_root.exists() else set()
     rc = subprocess_runner.run(
         args, cwd=crawler_dir, env=crawler_environment(), cancel_event=cancel_event, log_output=False,
     )
 
-    after = set(result_root.rglob("*.txt")) if result_root.exists() else set()
-    new_files = sorted(after - before)
-
-    blog_dir_path = config.blog_dir(work_dir)
-    blog_dir_path.mkdir(parents=True, exist_ok=True)
-    for f in new_files:
-        shutil.copy2(f, blog_dir_path / f.name)
-
-    logger.info("run_crawling: rc=%d, 신규 파일 %d건 복사", rc, len(new_files))
+    if context.queue_workspace is None:
+        after = set(result_root.rglob("*.txt")) if result_root.exists() else set()
+        new_files = sorted(after - before)
+        blog_dir_path = config.blog_dir(work_dir)
+        blog_dir_path.mkdir(parents=True, exist_ok=True)
+        for f in new_files:
+            shutil.copy2(f, blog_dir_path / f.name)
+        logger.info("run_crawling: rc=%d, 신규 파일 %d건 복사", rc, len(new_files))
     if rc == subprocess_runner.CANCELED_RC:
         return "canceled"
     return "failed" if rc != 0 else "success"
@@ -2723,7 +2769,7 @@ def _generate_and_review(
         if use_reimagined:
             reason = image_error.partition("\n")[0] + " 요청한 수량의 이미지를 확보하지 못했습니다."
         fail(
-            "AI 이미지 결과 확인",
+            _IMAGE_RESULT_FAILURE_PHASE,
             f"{reason} 상세 원인: 작업 폴더의 output/image_generation_error.txt",
         )
 
@@ -3129,9 +3175,12 @@ def run_pipeline(
     전달하기만 하면 된다(연쇄적으로 이후 단계도 자동으로 "canceled"/"skipped"가 됨).
     """
     reuse_dir = context.reuse_work_dir
-    isolate_retry = reuse_dir is not None and context.resume_work_dir is not None
-    work_dir = reuse_dir if reuse_dir is not None and not isolate_retry else _resolve_work_dir(context.keyword)
-    if isolate_retry:
+    isolate_retry = reuse_dir is not None and (context.resume_work_dir is not None or context.queue_workspace is not None)
+    work_dir = context.queue_workspace or (
+        reuse_dir if reuse_dir is not None and not isolate_retry else _resolve_work_dir(context.keyword))
+    if context.queue_workspace is not None:
+        create_queue_workspace(context, work_dir)
+    elif isolate_retry:
         work_dir.mkdir(parents=True, exist_ok=False)
 
     for d in (config.images_dir(work_dir), config.output_dir(work_dir)):
@@ -3145,12 +3194,13 @@ def run_pipeline(
             if source.is_file():
                 shutil.copy2(source, blog_dir / source.name)
         original_images = config.images_dir(reuse_dir).resolve()
-        for path in context.image_paths:
+        original_paths = [str(path) for path in original_images.glob('*') if path.is_file()]
+        references = _reference_attachments(replace(context, work_dir=reuse_dir, image_paths=original_paths))
+        for path in dict.fromkeys([*context.image_paths, *map(str, references.values())]):
             source = Path(path)
             if source.parent.resolve() == original_images and source.is_file():
                 shutil.copy2(source, config.images_dir(work_dir) / source.name)
-        remember_reference_attachments(work_dir, list(_reference_attachments(context)))
-        context.reuse_work_dir = work_dir
+        remember_reference_attachments(work_dir, list(references))
     context.work_dir = work_dir
     if context.resume_work_dir is not None:
         context.resume_work_dir = work_dir
@@ -3163,7 +3213,7 @@ def run_pipeline(
         logger.info("run_pipeline: 기존 작업 폴더 재사용: %s", work_dir)
         images_dir_path = config.images_dir(work_dir)
         if images_dir_path.exists():
-            context.image_paths = [str(p) for p in sorted(images_dir_path.iterdir()) if p.is_file()]
+            context = replace(context, image_paths=[str(p) for p in sorted(images_dir_path.iterdir()) if p.is_file()])
         crawl_status = "reused"
         if on_step:
             on_step("crawl", "running")
@@ -3180,6 +3230,10 @@ def run_pipeline(
         result["steps"]["crawl"] = {"status": crawl_status}
         if on_step:
             on_step("crawl", crawl_status)
+
+    if context.queue_workspace is not None and crawl_status in ('failed', 'canceled'):
+        (work_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        return result
 
     blog_dir_path = config.blog_dir(work_dir)
     blog_txts = list(blog_dir_path.glob("*.txt")) if blog_dir_path.exists() else []
@@ -3250,6 +3304,9 @@ def run_pipeline(
     result["steps"]["image_search"] = {"status": search_status}
     if on_step:
         on_step("image_search", search_status)
+
+    if context.queue_workspace is not None and gen_status == 'success' and 'failed' in (img_status, search_status):
+        gen_status = 'failed'
 
     if gen_status == "success":
         try:

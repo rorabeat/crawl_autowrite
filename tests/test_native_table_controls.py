@@ -315,7 +315,8 @@ with sync_playwright() as p:
         window.searches = window.inserts = 0;
         document.querySelector('[data-name=oglink]').onclick = () => popup.hidden = false;
         popup.querySelector('.se-popup-oglink-button').onclick = () => {
-            if (++window.searches === 4) confirm.disabled = false;
+            window.searches++;
+            confirm.disabled = popup.querySelector('input').value !== 'https://good.test/';
         };
         confirm.onclick = () => {
             window.inserts++;
@@ -326,13 +327,13 @@ with sync_playwright() as p:
         popup.querySelector('.se-popup-close-button').onclick = () => popup.hidden = true;
     }""")
     assert editor._apply_link(inner, 'https://example.test/PRIVATE_PATH', link_number=2) is None
-    assert doc.evaluate('[window.searches, window.inserts]') == [2, 0]
+    assert doc.evaluate('[window.searches, window.inserts]') == [1, 0]
     assert not doc.locator('#popup').is_visible()
     assert doc.locator('p').all_text_contents() == [
         'PRIVATE_ANCHOR 유지', '정상 출처', 'PRIVATE_ANCHOR', '다음 문단',
     ]
     assert editor._apply_link(inner, 'https://good.test/')
-    assert doc.evaluate('[window.searches, window.inserts]') == [4, 1]
+    assert doc.evaluate('[window.searches, window.inserts]') == [2, 1]
     assert not doc.locator('#popup').is_visible()
     editor.verify_link_cards(inner, ['https://good.test/'])
 
